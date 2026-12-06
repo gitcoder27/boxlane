@@ -137,16 +137,17 @@ class DaytonaProvider(ProviderDriver):
         slug = sync.slugify_project(req.workdir)
         remote_dir = f"/srv/offload/{slug}"
         client = Daytona(DaytonaConfig(api_key=api_key))
+        api = getattr(client, "v0", client)
         sb = None
         try:
             with lease:
                 with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=90.0):
-                    sbs = list(client.list())
+                    sbs = list(api.list())
                     sb = next((s for s in sbs if getattr(s, "name", None) == sb_name), None)
                     if sb is None:
                         raise RuntimeError(f"Daytona sandbox `{sb_name}` not found — run `boxlane provider provision {lane['id']}` first")
                     if str(getattr(sb, "state", "")).lower() != "started":
-                        client.start(sb, timeout=60)
+                        api.start(sb, timeout=60)
 
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
@@ -183,7 +184,7 @@ class DaytonaProvider(ProviderDriver):
                 info = slots.inspect_instance_slots(lane["id"], sb_name, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
                 if not info["any_busy"] and sb is not None:
                     try:
-                        client.stop(sb, timeout=45)
+                        api.stop(sb, timeout=45)
                     except Exception:
                         pass
             return result
@@ -198,11 +199,12 @@ class DaytonaProvider(ProviderDriver):
         try:
             from daytona import Daytona, DaytonaConfig  # type: ignore
             client = Daytona(DaytonaConfig(api_key=api_key))
+            api = getattr(client, "v0", client)
             sb_name = instance or self.instances(lane)[0]
-            sb = next((s for s in client.list() if getattr(s, "name", None) == sb_name), None)
+            sb = next((s for s in api.list() if getattr(s, "name", None) == sb_name), None)
             if sb is None:
                 return False, f"Sandbox `{sb_name}` not found"
-            client.stop(sb, timeout=60)
+            api.stop(sb, timeout=60)
             return True, f"Stopped Daytona sandbox `{sb_name}`"
         except Exception as exc:
             return False, str(exc)[:200]
@@ -247,7 +249,9 @@ class DaytonaProvider(ProviderDriver):
             return False, "DAYTONA_API_KEY not configured"
         try:
             from daytona import Daytona, DaytonaConfig  # type: ignore
-            sbs = list(Daytona(DaytonaConfig(api_key=api_key)).list())
+            client = Daytona(DaytonaConfig(api_key=api_key))
+            api = getattr(client, "v0", client)
+            sbs = list(api.list())
             return True, f"Daytona authenticated ({len(sbs)} sandbox(es) visible)"
         except ImportError:
             return True, "Daytona API key saved (install `pip install boxlane[daytona]` to run)"
