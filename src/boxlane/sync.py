@@ -147,7 +147,7 @@ def build_remote_exec_script(
     """Generate a POSIX bash script that sets caches, auto-installs deps when lockfiles change, and runs `user_cmd`."""
     lines = [
         "set -uo pipefail",
-        f"cd {shlex.quote(remote_dir)}",
+        f"mkdir -p {shlex.quote(remote_dir)} && cd {shlex.quote(remote_dir)}",
         f"export PLAYWRIGHT_BROWSERS_PATH=${{PLAYWRIGHT_BROWSERS_PATH:-{shlex.quote(playwright_path)}}}",
         f"export PNPM_STORE_DIR=${{PNPM_STORE_DIR:-{shlex.quote(cache_root + '/pnpm')}}}",
         f"export npm_config_cache=${{npm_config_cache:-{shlex.quote(cache_root + '/npm')}}}",
