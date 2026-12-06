@@ -1,0 +1,261 @@
+"""Shared workspace sync, lockfile-hash auto-install wrapper, and artifact pull-back utilities.
+
+All remote providers share this single implementation instead of duplicating 400+ lines of
+tarball packing, rsync preservation, and dependency-install scripting in each runner.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import tarfile
+import tempfile
+
+EXCLUDED_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    "dist",
+    "out",
+    "target",
+    "coverage",
+    "test-results",
+    "playwright-report",
+    ".cache",
+})
+
+
+def slugify_project(workdir: pathlib.Path) -> str:
+    resolved = str(workdir.resolve())
+    base = re.sub(r"[^a-zA-Z0-9._-]+", "-", workdir.name).strip("-") or "proj"
+    short_hash = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
+    return f"{base[:36]}-{short_hash}"
+
+
+def collect_workspace_files(workdir: pathlib.Path, extra_includes: list[str] | None = None) -> list[str]:
+    """Return relative file paths to sync (git-aware when inside a repo, excluding heavy caches)."""
+    rels: list[str] = []
+    seen: set[str] = set()
+    used_git = False
+
+    if (workdir / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(workdir), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0:
+                used_git = True
+                for raw in proc.stdout.split(b"\0"):
+                    if not raw:
+                        continue
+                    rel = raw.decode("utf-8", errors="surrogateescape")
+                    parts = pathlib.Path(rel).parts
+                    if any(p in EXCLUDED_DIRS for p in parts):
+                        continue
+                    full = workdir / rel
+                    if full.is_file() or full.is_symlink():
+                        if rel not in seen:
+                            seen.add(rel)
+                            rels.append(rel)
+        except Exception:
+            used_git = False
+
+    if not used_git:
+        for root, dirs, files in os.walk(workdir):
+            dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
+            rel_root = pathlib.Path(root).relative_to(workdir)
+            for fname in files:
+                rel = str(rel_root / fname) if str(rel_root) != "." else fname
+                if rel not in seen:
+                    seen.add(rel)
+                    rels.append(rel)
+
+    for inc in extra_includes or []:
+        inc_clean = inc.strip().lstrip("./")
+        if not inc_clean:
+            continue
+        target = workdir / inc_clean
+        if target.is_file() or target.is_symlink():
+            if inc_clean not in seen:
+                seen.add(inc_clean)
+                rels.append(inc_clean)
+        elif target.is_dir():
+            for root, _dirs, files in os.walk(target):
+                rel_root = pathlib.Path(root).relative_to(workdir)
+                for fname in files:
+                    rel = str(rel_root / fname)
+                    if rel not in seen:
+                        seen.add(rel)
+                        rels.append(rel)
+
+    return rels
+
+
+def build_sync_tarball(workdir: pathlib.Path, extra_includes: list[str] | None = None) -> tuple[str, int, int]:
+    """Create a gzip tarball of the workspace on disk. Returns (tar_path, file_count, size_bytes)."""
+    files = collect_workspace_files(workdir, extra_includes=extra_includes)
+    fd, tar_path = tempfile.mkstemp(prefix="boxlane-sync-", suffix=".tar.gz")
+    os.close(fd)
+    with tarfile.open(tar_path, "w:gz", compresslevel=5) as tf:
+        for rel in files:
+            full = workdir / rel
+            if full.exists() or full.is_symlink():
+                tf.add(str(full), arcname=rel, recursive=False)
+    size = os.path.getsize(tar_path)
+    return tar_path, len(files), size
+
+
+def build_sync_tar_bytes(workdir: pathlib.Path, extra_includes: list[str] | None = None) -> tuple[bytes, int]:
+    """Build an in-memory gzip tarball of the workspace. Returns (bytes, file_count)."""
+    files = collect_workspace_files(workdir, extra_includes=extra_includes)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=5) as tf:
+        for rel in files:
+            full = workdir / rel
+            if full.exists() or full.is_symlink():
+                tf.add(str(full), arcname=rel, recursive=False)
+    return buf.getvalue(), len(files)
+
+
+def build_remote_exec_script(
+    remote_dir: str,
+    user_cmd: str,
+    *,
+    install_mode: str = "auto",
+    is_browser: bool = False,
+    extra_env: list[str] | None = None,
+    cache_root: str = "/srv/caches",
+    playwright_path: str = "/opt/ms-playwright",
+) -> str:
+    """Generate a POSIX bash script that sets caches, auto-installs deps when lockfiles change, and runs `user_cmd`."""
+    lines = [
+        "set -uo pipefail",
+        f"cd {shlex.quote(remote_dir)}",
+        f"export PLAYWRIGHT_BROWSERS_PATH=${{PLAYWRIGHT_BROWSERS_PATH:-{shlex.quote(playwright_path)}}}",
+        f"export PNPM_STORE_DIR=${{PNPM_STORE_DIR:-{shlex.quote(cache_root + '/pnpm')}}}",
+        f"export npm_config_cache=${{npm_config_cache:-{shlex.quote(cache_root + '/npm')}}}",
+        f"export UV_CACHE_DIR=${{UV_CACHE_DIR:-{shlex.quote(cache_root + '/uv')}}}",
+        f"export BUN_INSTALL_CACHE_DIR=${{BUN_INSTALL_CACHE_DIR:-{shlex.quote(cache_root + '/bun')}}}",
+        "export CI=1 NEXT_TELEMETRY_DISABLED=1",
+        "export PATH=\"$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH\"",
+        "if [ -x /usr/local/bin/chromium ]; then export CHROME_PATH=/usr/local/bin/chromium CHROMIUM_PATH=/usr/local/bin/chromium PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/chromium; fi",
+    ]
+    if is_browser:
+        lines.append("export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1")
+
+    for kv in extra_env or []:
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                lines.append(f"export {k}={shlex.quote(v)}")
+
+    if install_mode in ("auto", "always"):
+        force_flag = "1" if install_mode == "always" else "0"
+        lines.append(
+            f"""
+_bl_force={force_flag}
+if [ -f package.json ]; then
+  _bl_lock_hash=$(cat package.json pnpm-lock.yaml package-lock.json yarn.lock bun.lock bun.lockb 2>/dev/null | sha256sum | awk '{{print $1}}')
+  if [ "$_bl_force" = "1" ] || [ ! -d node_modules ] || [ "$(cat .boxlane-node-hash 2>/dev/null || true)" != "$_bl_lock_hash" ]; then
+    if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+      pnpm install --frozen-lockfile || pnpm install
+    elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+      if command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile || bun install; else npm install; fi
+    elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then
+      yarn install --frozen-lockfile || yarn install
+    elif [ -f package-lock.json ]; then
+      npm ci || npm install
+    else
+      npm install
+    fi
+    printf '%s' "$_bl_lock_hash" > .boxlane-node-hash
+  fi
+fi
+if [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+  _bl_py_hash=$(cat pyproject.toml uv.lock requirements.txt 2>/dev/null | sha256sum | awk '{{print $1}}')
+  if [ "$_bl_force" = "1" ] || [ ! -d .venv ] || [ "$(cat .boxlane-py-hash 2>/dev/null || true)" != "$_bl_py_hash" ]; then
+    if command -v uv >/dev/null 2>&1; then
+      if [ -f uv.lock ]; then uv sync --frozen || uv sync
+      elif [ -f pyproject.toml ]; then uv venv -q .venv && uv pip install --python .venv/bin/python -e . || true
+      elif [ -f requirements.txt ]; then uv venv -q .venv && uv pip install --python .venv/bin/python -r requirements.txt || true
+      fi
+    fi
+    printf '%s' "$_bl_py_hash" > .boxlane-py-hash
+  fi
+  if [ -d .venv/bin ]; then export PATH="$PWD/.venv/bin:$PATH"; fi
+fi
+""".strip()
+        )
+
+    lines.append(user_cmd)
+    return "\n".join(lines) + "\n"
+
+
+def parse_pull_specs(pull_args: list[str] | None) -> list[tuple[str, str]]:
+    """Parse `--pull REMOTE_REL[:LOCAL_PATH]` specs into (remote_rel, local_path) pairs."""
+    out: list[tuple[str, str]] = []
+    for spec in pull_args or []:
+        s = spec.strip()
+        if not s:
+            continue
+        if ":" in s:
+            remote_rel, local_dst = s.split(":", 1)
+        else:
+            remote_rel, local_dst = s, s
+        out.append((remote_rel.strip(), local_dst.strip()))
+    return out
+
+
+def unpack_pull_tar(tar_bytes: bytes, dest_root: pathlib.Path, specs: list[tuple[str, str]]) -> int:
+    """Safely extract pulled artifact tarball (matching pull_0, pull_1, ... archive entries) into local destinations."""
+    extracted = 0
+    if not tar_bytes:
+        return 0
+    with tempfile.TemporaryDirectory(prefix="boxlane-pull-") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                # Prevent path traversal
+                mpath = pathlib.Path(member.name)
+                if mpath.is_absolute() or ".." in mpath.parts:
+                    continue
+                tf.extract(member, path=tmp, filter="data")
+        for idx, (_remote_rel, local_dst) in enumerate(specs):
+            src = tmp / f"pull_{idx}"
+            if not src.exists():
+                continue
+            dst = pathlib.Path(local_dst)
+            if not dst.is_absolute():
+                dst = dest_root / dst
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+                for root, _dirs, files in os.walk(src):
+                    rel_root = pathlib.Path(root).relative_to(src)
+                    (dst / rel_root).mkdir(parents=True, exist_ok=True)
+                    for fname in files:
+                        sfile = pathlib.Path(root) / fname
+                        dfile = dst / rel_root / fname
+                        dfile.write_bytes(sfile.read_bytes())
+                        extracted += 1
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+                extracted += 1
+    return extracted

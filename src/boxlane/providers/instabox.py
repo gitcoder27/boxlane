@@ -1,0 +1,269 @@
+"""InstaBox cloud micro-VM provider driver (multi-account support, cooldown/runway aware)."""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from typing import Any
+
+from boxlane import health, slots, sync
+from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
+from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
+from boxlane.security import load_credentials
+
+
+def _instabox_bin() -> str | None:
+    return shutil.which("instabox")
+
+
+def _instabox_env(lane: dict[str, Any], creds: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    cfg_dir = str(lane.get("config_dir") or creds.get("config_dir") or "").strip()
+    if cfg_dir:
+        expanded = os.path.expanduser(cfg_dir)
+        env["INSTABOX_CONFIG_DIR"] = expanded
+        env["XDG_CONFIG_HOME"] = expanded
+    api_key = str(creds.get("api_key") or "").strip()
+    if api_key:
+        env["INSTABOX_API_KEY"] = api_key
+    return env
+
+
+class InstaBoxProvider(ProviderDriver):
+    meta = ProviderMeta(
+        kind="instabox",
+        name="InstaBox",
+        tagline="Fast x86_64 AMD EPYC micro-VMs with persistent /data, Docker & streaming exec",
+        category="cloud-vm",
+        specs="4 vCPU AMD EPYC / 8 GiB RAM / 20 GiB /data",
+        pricing="Free tier (session runway + cooldown) or paid",
+        docs_url="https://instabox.dev",
+        supports_docker=True,
+        supports_browser=True,
+        default_max_timeout_sec=600,
+        default_job_slots=2,
+        default_browser_slots=1,
+        supports_provision=False,
+        supports_pause=False,
+        supports_prune=True,
+        auth_fields=[
+            AuthField("api_key", "InstaBox API Key (optional if CLI logged in)", "secret", False, "ib_...", "Or authenticate via `instabox login`"),
+            AuthField("config_dir", "Config Directory (optional, for extra accounts)", "path", False, "~/.config/instabox", "Separate CLI config dir for secondary accounts"),
+        ],
+        config_fields=[
+            ConfigField("box", "Box Name", "text", "boxlane-worker", "Name of your InstaBox machine"),
+            ConfigField("min_runway_min", "Min runway before cooldown (min)", "number", 10),
+            ConfigField("max_timeout_sec", "Max timeout (seconds)", "number", 600),
+            ConfigField("job_slots", "Concurrent job slots", "number", 2),
+        ],
+        default_lane={
+            "id": "instabox",
+            "provider": "instabox",
+            "label": "InstaBox",
+            "enabled": True,
+            "box": "boxlane-worker",
+            "max_timeout_sec": 600,
+            "supports_docker": True,
+            "supports_browser": True,
+            "browser_slots": 1,
+            "job_slots": 2,
+            "min_runway_min": 10,
+        },
+    )
+
+    def _creds(self, lane: dict[str, Any]) -> dict[str, Any]:
+        return load_credentials(f"instabox-{lane['id']}") or load_credentials("instabox")
+
+    def instances(self, lane: dict[str, Any]) -> list[str]:
+        return [str(lane.get("box") or "boxlane-worker")]
+
+    def is_configured(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        if not _instabox_bin():
+            return False, "instabox CLI not installed (`npm i -g instabox`)"
+        if not str(lane.get("box") or "").strip():
+            return False, "box name not configured"
+        return True, "CLI installed"
+
+    def _get_info(self, lane: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        ib = _instabox_bin()
+        if not ib:
+            return None, "instabox CLI missing"
+        box = self.instances(lane)[0]
+        try:
+            p = subprocess.run(
+                [ib, "get", box, "--json"],
+                env=_instabox_env(lane, self._creds(lane)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if p.returncode != 0:
+                return None, (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:180]
+            return json.loads(p.stdout), ""
+        except Exception as exc:
+            return None, str(exc)
+
+    def check_ready(
+        self,
+        lane: dict[str, Any],
+        *,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        cwd: str = "",
+    ) -> tuple[bool, str, str | None]:
+        ok, reason = self.is_configured(lane)
+        if not ok:
+            return False, reason, None
+        box = self.instances(lane)[0]
+        h_ok, h_reason = health.check(f"instabox:{lane['id']}:{box}")
+        if not h_ok:
+            return False, h_reason, None
+
+        info = slots.inspect_instance_slots(
+            lane["id"],
+            box,
+            job_slots=int(lane.get("job_slots", 2)),
+            browser_slots=int(lane.get("browser_slots", 1)),
+        )
+        if is_browser:
+            if info["any_busy"]:
+                return False, "busy", None
+        else:
+            if info["browser_busy"] > 0 or info["job_busy"] >= info["job_total"]:
+                return False, "busy", None
+            jpaths = [slots.slot_lock_path(lane["id"], box, "job", i) for i in range(1, info["job_total"] + 1)]
+            if cwd and slots.instance_has_active_cwd(jpaths, cwd):
+                return False, "same-repo busy", None
+
+        # Check live cooldown / runway if CLI responds
+        box_info, err = self._get_info(lane)
+        if box_info is None:
+            return False, f"unreachable: {err}", None
+        cooldown_until = box_info.get("cooldown_until") or box_info.get("cooldownUntil")
+        if isinstance(cooldown_until, str) and cooldown_until:
+            try:
+                dt = datetime.datetime.fromisoformat(cooldown_until.replace("Z", "+00:00"))
+                if dt.timestamp() > time.time():
+                    return False, "cooldown active", None
+            except ValueError:
+                pass
+        return True, "ready", box
+
+    def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
+        t0 = time.monotonic()
+        ib = _instabox_bin()
+        box = instance or self.instances(lane)[0]
+        if not ib:
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, 0.0, infra_error=True, reason="instabox CLI missing")
+
+        lease = slots.try_acquire_slot(
+            lane_id=lane["id"],
+            provider="instabox",
+            instance=box,
+            is_browser=req.is_browser,
+            job_slots=int(lane.get("job_slots", 2)),
+            browser_slots=int(lane.get("browser_slots", 1)),
+            exclusive_browser=True,
+            cwd=str(req.workdir),
+            cmd=req.cmd,
+        )
+        if lease is None:
+            return RunResult(EXIT_SLOT_BUSY, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), slot_busy=True, reason="slot busy")
+
+        env = _instabox_env(lane, self._creds(lane))
+        slug = sync.slugify_project(req.workdir)
+        remote_dir = f"/data/offload/{slug}"
+        timeout = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 600)))
+
+        try:
+            with lease:
+                if not req.no_sync:
+                    tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
+                    sync_cmd = (
+                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && tar -xzf - -C \"$_t\" && "
+                        f"rsync -a --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
+                    )
+                    sp = subprocess.run(
+                        [ib, "exec", box, "--stdin", "--timeout", "120", "--", "bash", "-c", sync_cmd],
+                        input=tar_bytes,
+                        env=env,
+                        capture_output=True,
+                        timeout=140,
+                        check=False,
+                    )
+                    if sp.returncode != 0:
+                        msg = (sp.stderr or sp.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
+                        health.record(f"instabox:{lane['id']}:{box}", False, msg)
+                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
+
+                script = sync.build_remote_exec_script(
+                    remote_dir,
+                    req.cmd,
+                    install_mode=req.install_mode,
+                    is_browser=req.is_browser,
+                    extra_env=req.extra_env,
+                    cache_root="/data/caches",
+                    playwright_path="/data/ms-playwright",
+                )
+                ep = subprocess.run(
+                    [ib, "exec", box, "--stream", "--stdin", "--timeout", str(timeout), "--", "bash", "-s"],
+                    input=script.encode("utf-8"),
+                    env=env,
+                    stdout=subprocess.PIPE if req.capture_output else None,
+                    stderr=subprocess.PIPE if req.capture_output else None,
+                    timeout=timeout + 30,
+                    check=False,
+                )
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_lines = [f"cd {shlex.quote(remote_dir)}", "_p=$(mktemp -d)"]
+                    for idx, (rrel, _) in enumerate(specs):
+                        pack_lines.append(f"if [ -e {shlex.quote(rrel)} ]; then cp -a {shlex.quote(rrel)} \"$_p/pull_{idx}\"; fi")
+                    pack_lines.append("tar -czf - -C \"$_p\" . && rm -rf \"$_p\"")
+                    pp = subprocess.run(
+                        [ib, "exec", box, "--timeout", "120", "--", "bash", "-c", " && ".join(pack_lines)],
+                        env=env,
+                        capture_output=True,
+                        timeout=140,
+                        check=False,
+                    )
+                    if pp.returncode == 0 and pp.stdout:
+                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+
+                health.record(f"instabox:{lane['id']}:{box}", True)
+                return RunResult(
+                    rc=int(ep.returncode),
+                    lane_id=lane["id"],
+                    provider="instabox",
+                    instance=box,
+                    duration_sec=round(time.monotonic() - t0, 2),
+                    stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
+                    stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
+                )
+        except Exception as exc:
+            health.record(f"instabox:{lane['id']}:{box}", False, str(exc))
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
+
+    def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        info, err = self._get_info(lane)
+        if info is None:
+            return False, err
+        state = info.get("status") or info.get("state") or "ok"
+        return True, f"Box `{self.instances(lane)[0]}` reachable (state: {state})"
+
+    def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
+        ib = _instabox_bin()
+        if not ib:
+            return False, "instabox CLI missing"
+        box = instance or self.instances(lane)[0]
+        cmd = "rm -rf /data/offload/* && mkdir -p /data/offload" if prune_all else "find /data/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+        p = subprocess.run([ib, "exec", box, "--timeout", "60", "--", "bash", "-c", cmd], env=_instabox_env(lane, self._creds(lane)), capture_output=True, text=True, timeout=75, check=False)
+        if p.returncode == 0:
+            return True, f"Pruned /data/offload on {box}"
+        return False, (p.stderr or f"exit {p.returncode}").strip()[:200]

@@ -1,0 +1,167 @@
+"""Unit tests for Boxlane core primitives: security, slots, circuit breaker, sync, and ledger."""
+from __future__ import annotations
+
+import io
+import os
+import pathlib
+import stat
+import tarfile
+
+from boxlane import config, health, ledger, security, slots, sync
+
+
+def test_secret_redaction_and_chmod600_storage():
+    raw = "Authorization: Bearer sk-1234567890abcdef --api-key=secret123 https://user:pw@example.com/path"
+    cleaned = security.redact(raw)
+    assert "sk-1234567890abcdef" not in cleaned
+    assert "secret123" not in cleaned
+    assert "user:pw@" not in cleaned
+    assert "[redacted]" in cleaned
+
+    p = security.save_credentials("e2b-lane1", {"api_key": "e2b_supersecretvalue999", "host": "example.com"})
+    mode = stat.S_IMODE(os.stat(p).st_mode)
+    assert mode == 0o600
+
+    loaded = security.load_credentials("e2b-lane1")
+    assert loaded["api_key"] == "e2b_supersecretvalue999"
+
+    summary = security.redacted_credentials_summary("e2b-lane1")
+    assert summary["api_key"]["set"] is True
+    assert "supersecret" not in summary["api_key"]["preview"]
+    assert summary["host"]["value"] == "example.com"
+
+
+def test_exclusive_browser_locking_and_cwd_collision(tmp_path: pathlib.Path):
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    # Acquire job slot 1 on repo_a
+    lease1 = slots.try_acquire_slot(
+        lane_id="vm1", provider="ssh", instance="host1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+    )
+    assert lease1 is not None
+
+    # Same cwd on same instance must be rejected to prevent stomping remote workspace
+    lease_dup = slots.try_acquire_slot(
+        lane_id="vm1", provider="ssh", instance="host1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+    )
+    assert lease_dup is None
+
+    # Exclusive browser lock must fail while job slot 1 is held
+    lease_browser = slots.try_acquire_slot(
+        lane_id="vm1", provider="ssh", instance="host1", is_browser=True,
+        job_slots=2, browser_slots=1, exclusive_browser=True, cwd=str(repo_b), cmd="playwright test",
+    )
+    assert lease_browser is None
+
+    # Different cwd job slot 2 succeeds
+    lease2 = slots.try_acquire_slot(
+        lane_id="vm1", provider="ssh", instance="host1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_b), cmd="npm test",
+    )
+    assert lease2 is not None
+
+    info = slots.inspect_instance_slots("vm1", "host1", job_slots=2, browser_slots=1)
+    assert info["job_busy"] == 2
+    assert len(info["jobs"]) == 2
+
+    lease1.release()
+    lease2.release()
+
+    # Now exclusive browser lock succeeds and claims all job slots
+    lease_b = slots.try_acquire_slot(
+        lane_id="vm1", provider="ssh", instance="host1", is_browser=True,
+        job_slots=2, browser_slots=1, exclusive_browser=True, cwd=str(repo_b), cmd="playwright test",
+    )
+    assert lease_b is not None
+    info_b = slots.inspect_instance_slots("vm1", "host1", job_slots=2, browser_slots=1)
+    assert info_b["browser_busy"] == 1
+    assert info_b["job_busy"] == 2
+    assert len(info_b["jobs"]) == 1  # placeholder job slots filtered out cleanly
+    lease_b.release()
+
+
+def test_circuit_breaker_exponential_backoff_and_reset():
+    ok, _ = health.check("modal:pool")
+    assert ok is True
+
+    health.record("modal:pool", False, reason="timeout", fail_ttl=60.0, max_fail_ttl=300.0)
+    ok2, reason2 = health.check("modal:pool")
+    assert ok2 is False
+    assert "timeout" in reason2
+
+    st = health.read_all()["modal:pool"]
+    assert st["tripped"] is True
+    assert st["fails"] == 1
+
+    health.record("modal:pool", False, reason="timeout again", fail_ttl=60.0, max_fail_ttl=300.0)
+    st2 = health.read_all()["modal:pool"]
+    assert st2["fails"] == 2
+    assert st2["remaining_sec"] > 60.0
+
+    health.reset("modal:pool")
+    assert health.check("modal:pool")[0] is True
+
+
+def test_sync_tarball_exclusions_and_pull_traversal_guard(tmp_path: pathlib.Path):
+    proj = tmp_path / "demo"
+    (proj / "src").mkdir(parents=True)
+    (proj / "node_modules" / "pkg").mkdir(parents=True)
+    (proj / "dist").mkdir(parents=True)
+    (proj / "src" / "app.ts").write_text("export const x = 1;\n")
+    (proj / "node_modules" / "pkg" / "index.js").write_text("heavy")
+    (proj / "dist" / "out.js").write_text("compiled")
+
+    tar_bytes, count = sync.build_sync_tar_bytes(proj)
+    assert count == 1
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        names = tf.getnames()
+    assert "src/app.ts" in names
+    assert all("node_modules" not in n for n in names)
+    assert all("dist/" not in n for n in names)
+
+    # Extra include overrides excluded dir
+    tar_bytes2, count2 = sync.build_sync_tar_bytes(proj, extra_includes=["dist"])
+    assert count2 == 2
+
+    # Pull unpack rejects path traversal
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        bad = tarfile.TarInfo("../evil.txt")
+        bad.size = 4
+        tf.addfile(bad, io.BytesIO(b"evil"))
+        good = tarfile.TarInfo("pull_0")
+        good.size = 2
+        tf.addfile(good, io.BytesIO(b"ok"))
+    extracted = sync.unpack_pull_tar(buf.getvalue(), proj, [("report.txt", "out/report.txt")])
+    assert extracted == 1
+    assert (proj / "out" / "report.txt").read_text() == "ok"
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_config_crud_and_ledger_summary():
+    cfg = config.load_config()
+    assert cfg["lanes"][0]["provider"] == "local"
+
+    config.upsert_lane({"id": "ssh-1", "provider": "ssh", "label": "Hetzner", "host": "10.0.0.1", "supports_docker": True})
+    lanes = config.load_config()["lanes"]
+    # Remote lanes automatically inserted before local fallback
+    assert [l["id"] for l in lanes] == ["ssh-1", "local"]
+
+    config.reorder_lanes(["local", "ssh-1"])
+    assert [l["id"] for l in config.load_config()["lanes"]] == ["local", "ssh-1"]
+
+    ledger.record_event(
+        lane_id="ssh-1", provider="ssh", instance="10.0.0.1",
+        cmd="pytest -q --api-key=secret999", cwd="/work/demo", rc=0,
+        started_epoch=100.0, ended_epoch=104.5,
+        skipped=[{"lane_id": "instabox", "reason": "busy"}],
+    )
+    summary = ledger.summarize_history(range_sec=9999999999.0)
+    assert summary["total"] == 1
+    assert summary["spillovers"] == 1
+    assert "secret999" not in summary["events"][0]["cmd"]

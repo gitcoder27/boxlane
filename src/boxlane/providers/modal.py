@@ -1,0 +1,364 @@
+"""Modal serverless 1x-rate Function burst provider (multi-profile, up to 8 slots/profile, built-in deploy)."""
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from typing import Any
+
+from boxlane import health, ledger, slots, sync
+from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
+from boxlane.paths import home_dir, provider_state_file
+from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
+from boxlane.security import load_credentials
+
+EST_USD_PER_SEC = 0.16 / 3600.0  # 1x Function rate: 2 phys cores (4 vCPU) + 8 GiB RAM
+
+MODAL_APP_TEMPLATE = '''"""Auto-generated Boxlane 1x-rate Modal Function runner."""
+from __future__ import annotations
+import io, os, pathlib, shlex, shutil, subprocess, tarfile, tempfile, time
+import modal
+
+APP_NAME = "{app_name}"
+VOLUME_NAME = "{volume_name}"
+
+app = modal.App(APP_NAME)
+cache_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+CACHE_ROOT = "/vol"
+
+offload_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "curl", "ca-certificates", "unzip", "rsync", "build-essential", "pkg-config", "procps", "xz-utils")
+    .pip_install("uv")
+    .run_commands(
+        "curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz -o /tmp/node.tar.xz && "
+        "tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 && rm -f /tmp/node.tar.xz && npm install -g pnpm yarn",
+        "curl -fsSL https://bun.sh/install | bash && ln -sf /root/.bun/bin/bun /usr/local/bin/bun && ln -sf /root/.bun/bin/bunx /usr/local/bin/bunx",
+        "mkdir -p /opt/ms-playwright && PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx -y playwright install --with-deps chromium && "
+        "CHROME=$(find /opt/ms-playwright -type f -name chrome | head -n 1) && if [ -n \\"$CHROME\\" ]; then ln -sf \\"$CHROME\\" /usr/local/bin/chromium; fi",
+    )
+    .env({{
+        "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
+        "CHROME_PATH": "/usr/local/bin/chromium",
+        "CHROMIUM_PATH": "/usr/local/bin/chromium",
+        "PUPPETEER_EXECUTABLE_PATH": "/usr/local/bin/chromium",
+        "NEXT_TELEMETRY_DISABLED": "1",
+        "CI": "1",
+    }})
+)
+
+@app.function(image=offload_image, cpu=2.0, memory=8192, timeout=900, scaledown_window=15, volumes={{CACHE_ROOT: cache_vol}})
+def run_job(tar_bytes: bytes, slug: str, script: str, pull_specs: list[str] | None = None, timeout_sec: int = 600):
+    for sub in ("pnpm", "npm", "uv", "bun"):
+        os.makedirs(f"{{CACHE_ROOT}}/{{sub}}", exist_ok=True)
+    workdir = pathlib.Path(tempfile.mkdtemp(prefix=f"bl-{{slug[:20]}}-", dir="/tmp"))
+    try:
+        if tar_bytes:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                tf.extractall(path=str(workdir))
+        env = os.environ.copy()
+        env["PNPM_STORE_DIR"] = f"{{CACHE_ROOT}}/pnpm"
+        env["npm_config_cache"] = f"{{CACHE_ROOT}}/npm"
+        env["UV_CACHE_DIR"] = f"{{CACHE_ROOT}}/uv"
+        env["BUN_INSTALL_CACHE_DIR"] = f"{{CACHE_ROOT}}/bun"
+        proc = subprocess.Popen(["bash", "-s"], cwd=str(workdir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(script.encode("utf-8"))
+        proc.stdin.close()
+        for chunk in iter(lambda: proc.stdout.read(4096), b""):
+            yield ("out", chunk)
+        rc = proc.wait(timeout=max(10, int(timeout_sec)))
+        artifacts = None
+        if pull_specs:
+            buf = io.BytesIO()
+            added = 0
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for idx, spec in enumerate(pull_specs):
+                    rrel = spec.split(":", 1)[0] if ":" in spec else spec
+                    src = pathlib.Path(rrel) if rrel.startswith("/") else (workdir / rrel)
+                    if src.exists():
+                        tf.add(str(src), arcname=f"pull_{{idx}}")
+                        added += 1
+            if added:
+                artifacts = buf.getvalue()
+        cache_vol.commit()
+        yield ("done", {{"rc": int(rc), "artifacts": artifacts}})
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+'''
+
+
+def _modal_toml_profiles() -> list[str]:
+    toml_path = pathlib.Path(os.environ.get("MODAL_CONFIG_PATH", str(home_dir() / ".modal.toml")))
+    if not toml_path.is_file():
+        return []
+    try:
+        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    active: list[str] = []
+    others: list[str] = []
+    for name, sec in data.items():
+        if not isinstance(sec, dict):
+            continue
+        if not (sec.get("token_id") and sec.get("token_secret")):
+            continue
+        if sec.get("active"):
+            active.append(name)
+        else:
+            others.append(name)
+    return active + others
+
+
+class ModalProvider(ProviderDriver):
+    meta = ProviderMeta(
+        kind="modal",
+        name="Modal",
+        tagline="Serverless x86_64 burst pool (up to 8 parallel slots/profile, 1x Function rate, $0 idle)",
+        category="serverless",
+        specs="4 vCPU (2 phys) / 8 GiB RAM / persistent Volume",
+        pricing="$30/mo Starter credit (~185 hrs/mo @ ~$0.16/hr)",
+        docs_url="https://modal.com/docs",
+        supports_docker=False,
+        supports_browser=True,
+        default_max_timeout_sec=840,
+        default_job_slots=8,
+        default_browser_slots=8,
+        supports_provision=True,
+        supports_pause=False,
+        supports_prune=False,
+        auth_fields=[
+            AuthField("token_id", "Modal Token ID (or use ~/.modal.toml)", "secret", False, "ak-...", "Optional if `~/.modal.toml` is already configured"),
+            AuthField("token_secret", "Modal Token Secret", "secret", False, "as-...", "Matches your Modal token ID"),
+        ],
+        config_fields=[
+            ConfigField("app_name", "Modal App Name", "text", "boxlane-offload"),
+            ConfigField("local_budget_usd_per_profile", "Monthly cap per profile (USD)", "number", 25.0),
+            ConfigField("max_slots_per_profile", "Max concurrent slots per profile", "number", 8),
+            ConfigField("max_timeout_sec", "Max timeout (seconds)", "number", 840),
+        ],
+        default_lane={
+            "id": "modal",
+            "provider": "modal",
+            "label": "Modal Pool",
+            "enabled": True,
+            "app_name": "boxlane-offload",
+            "max_timeout_sec": 840,
+            "supports_docker": False,
+            "supports_browser": True,
+            "browser_slots": 8,
+            "job_slots": 8,
+            "local_budget_usd_per_profile": 25.0,
+            "max_slots_per_profile": 8,
+        },
+    )
+
+    def _creds(self, lane: dict[str, Any]) -> dict[str, Any]:
+        return load_credentials(f"modal-{lane['id']}") or load_credentials("modal")
+
+    def instances(self, lane: dict[str, Any]) -> list[str]:
+        profs = _modal_toml_profiles()
+        if profs:
+            return profs
+        creds = self._creds(lane)
+        if creds.get("token_id") and creds.get("token_secret"):
+            return ["default"]
+        return ["default"]
+
+    def is_configured(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        creds = self._creds(lane)
+        has_token = bool(creds.get("token_id") and creds.get("token_secret"))
+        has_env = bool(os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"))
+        has_toml = bool(_modal_toml_profiles())
+        if not (has_token or has_env or has_toml):
+            return False, "Modal credentials not configured (`modal token set` or add token in UI)"
+        return True, "configured"
+
+    def budget_status(self, lane: dict[str, Any]) -> dict[str, Any]:
+        cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
+        profs = self.instances(lane)
+        total_cap = round(cap_per * max(1, len(profs)), 2)
+        total_used, _ = ledger.sum_usage("modal", "est_usd", monthly=True)
+        any_under = False
+        for p in profs:
+            p_used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=p)
+            if p_used < cap_per:
+                any_under = True
+        pct = round(100.0 * total_used / total_cap, 1) if total_cap > 0 else None
+        return {
+            "ok": any_under,
+            "label": f"${total_used:.2f} / ${total_cap:.0f} mo",
+            "used": round(total_used, 2),
+            "cap": total_cap,
+            "unit": "USD",
+            "pct": pct,
+            "reason": "" if any_under else f"all Modal profiles hit ${cap_per:.0f}/mo local cap",
+        }
+
+    def check_ready(
+        self,
+        lane: dict[str, Any],
+        *,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        cwd: str = "",
+    ) -> tuple[bool, str, str | None]:
+        ok, reason = self.is_configured(lane)
+        if not ok:
+            return False, reason, None
+        h_ok, h_reason = health.check(f"modal:{lane['id']}")
+        if not h_ok:
+            return False, h_reason, None
+
+        cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
+        max_slots = int(lane.get("max_slots_per_profile", 8))
+        for prof in self.instances(lane):
+            used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=prof)
+            if used >= cap_per:
+                continue
+            info = slots.inspect_instance_slots(lane["id"], prof, job_slots=max_slots, browser_slots=0)
+            if info["job_busy"] < max_slots:
+                return True, "ready", prof
+        bud = self.budget_status(lane)
+        return False, bud.get("reason") or "all Modal slots busy", None
+
+    def _modal_env(self, lane: dict[str, Any], profile: str) -> dict[str, str]:
+        env = os.environ.copy()
+        creds = self._creds(lane)
+        if creds.get("token_id") and creds.get("token_secret"):
+            env["MODAL_TOKEN_ID"] = str(creds["token_id"])
+            env["MODAL_TOKEN_SECRET"] = str(creds["token_secret"])
+        elif profile and profile != "default":
+            env["MODAL_PROFILE"] = profile
+        return env
+
+    def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
+        t0 = time.monotonic()
+        prof = instance or self.instances(lane)[0]
+        max_slots = int(lane.get("max_slots_per_profile", 8))
+        lease = slots.try_acquire_slot(
+            lane_id=lane["id"],
+            provider="modal",
+            instance=prof,
+            is_browser=False,  # Modal isolates every invocation in its own container!
+            job_slots=max_slots,
+            browser_slots=0,
+            exclusive_browser=False,
+            cwd=str(req.workdir),
+            cmd=req.cmd,
+            prevent_same_cwd=False,
+        )
+        if lease is None:
+            return RunResult(EXIT_SLOT_BUSY, lane["id"], "modal", prof, round(time.monotonic() - t0, 2), slot_busy=True, reason="modal profile slots full")
+
+        try:
+            import modal  # type: ignore
+        except ImportError:
+            lease.release()
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "modal", prof, round(time.monotonic() - t0, 2), infra_error=True, reason="modal package not installed (`pip install boxlane[modal]`)")
+
+        app_name = str(lane.get("app_name") or "boxlane-offload")
+        slug = sync.slugify_project(req.workdir)
+        tar_bytes = b"" if req.no_sync else sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)[0]
+        script = sync.build_remote_exec_script(
+            ".",
+            req.cmd,
+            install_mode=req.install_mode,
+            is_browser=req.is_browser,
+            extra_env=req.extra_env,
+            cache_root="/vol",
+            playwright_path="/opt/ms-playwright",
+        )
+        timeout = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 840)))
+
+        try:
+            with lease:
+                old_env = {k: os.environ.get(k) for k in ("MODAL_PROFILE", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")}
+                new_env = self._modal_env(lane, prof)
+                for k in old_env:
+                    if k in new_env:
+                        os.environ[k] = new_env[k]
+                try:
+                    fn = modal.Function.from_name(app_name, "run_job")
+                    stdout_chunks: list[str] = []
+                    rc = 1
+                    artifacts = None
+                    for kind, payload in fn.remote_gen(tar_bytes, slug, script, req.pull_specs or None, timeout):
+                        if kind == "out":
+                            text = payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+                            if req.capture_output:
+                                stdout_chunks.append(text)
+                            else:
+                                sys.stdout.write(text)
+                                sys.stdout.flush()
+                        elif kind == "done" and isinstance(payload, dict):
+                            rc = int(payload.get("rc", 1))
+                            artifacts = payload.get("artifacts")
+                    if artifacts and req.pull_specs:
+                        sync.unpack_pull_tar(artifacts, req.workdir, sync.parse_pull_specs(req.pull_specs))
+                finally:
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                dur = round(time.monotonic() - t0, 2)
+                ledger.record_usage("modal", {"profile": prof, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
+                health.record(f"modal:{lane['id']}", True)
+                return RunResult(
+                    rc=rc,
+                    lane_id=lane["id"],
+                    provider="modal",
+                    instance=prof,
+                    duration_sec=dur,
+                    stdout="".join(stdout_chunks) if req.capture_output else "",
+                )
+        except Exception as exc:
+            dur = round(time.monotonic() - t0, 2)
+            health.record(f"modal:{lane['id']}", False, str(exc))
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "modal", prof, dur, infra_error=True, stderr=str(exc), reason=str(exc))
+
+    def provision(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        modal_bin = shutil.which("modal")
+        if not modal_bin:
+            return False, "`modal` CLI not found (`pip install boxlane[modal]`)"
+        app_name = str(lane.get("app_name") or "boxlane-offload")
+        app_file = provider_state_file("modal", f"{app_name}.py")
+        app_file.parent.mkdir(parents=True, exist_ok=True)
+        app_file.write_text(
+            MODAL_APP_TEMPLATE.format(app_name=app_name, volume_name=f"{app_name}-cache"),
+            encoding="utf-8",
+        )
+        deployed: list[str] = []
+        for prof in self.instances(lane):
+            p = subprocess.run(
+                [modal_bin, "deploy", str(app_file)],
+                env=self._modal_env(lane, prof),
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+            if p.returncode != 0:
+                return False, f"Modal deploy failed on {prof}: {(p.stderr or p.stdout).strip()[:240]}"
+            deployed.append(prof)
+        return True, f"Deployed Modal app `{app_name}` to profiles: {', '.join(deployed)}"
+
+    def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        ok, reason = self.is_configured(lane)
+        if not ok:
+            return False, reason
+        modal_bin = shutil.which("modal")
+        if not modal_bin:
+            return True, f"Credentials found for {len(self.instances(lane))} profile(s) (install `modal` SDK to deploy/run)"
+        prof = self.instances(lane)[0]
+        p = subprocess.run([modal_bin, "app", "list"], env=self._modal_env(lane, prof), capture_output=True, text=True, timeout=20, check=False)
+        if p.returncode == 0:
+            return True, f"Modal authenticated ({len(self.instances(lane))} profile(s))"
+        return False, (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:200]

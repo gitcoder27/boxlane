@@ -1,0 +1,2 @@
+# ports: 8795
+ui: PYTHONPATH=src python3 -m boxlane.cli ui --host 127.0.0.1 --port 8795

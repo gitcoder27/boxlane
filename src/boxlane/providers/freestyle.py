@@ -1,0 +1,273 @@
+"""Freestyle KVM micro-VM pool provider (Docker + Playwright, <400ms resume, instant auto-pause)."""
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from typing import Any
+
+from boxlane import health, ledger, slots, sync
+from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
+from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
+from boxlane.security import load_credentials
+
+
+def _freestyle_bin() -> str | None:
+    return shutil.which("freestyle")
+
+
+class FreestyleProvider(ProviderDriver):
+    meta = ProviderMeta(
+        kind="freestyle",
+        name="Freestyle",
+        tagline="Fast KVM micro-VMs (<400ms resume, Docker-in-Docker, Playwright, instant $0 idle pause)",
+        category="cloud-vm",
+        specs="4 vCPU AMD EPYC Milan / 8 GiB RAM / 32 GiB disk",
+        pricing="200 vCPU-hrs & 400 GiB-hrs/mo free ($0 paused)",
+        docs_url="https://www.freestyle.sh/docs",
+        supports_docker=True,
+        supports_browser=True,
+        default_max_timeout_sec=1200,
+        default_job_slots=2,
+        default_browser_slots=1,
+        supports_provision=False,
+        supports_pause=True,
+        supports_prune=True,
+        auth_fields=[
+            AuthField("api_key", "Freestyle API Key", "secret", True, "fs_...", "From freestyle.sh dashboard", "FREESTYLE_API_KEY"),
+        ],
+        config_fields=[
+            ConfigField("vms", "VM Names (comma-separated)", "list", ["fs-offload", "fs-offload-2"]),
+            ConfigField("monthly_vcpu_hrs_cap", "Monthly vCPU-hr cap", "number", 180.0),
+            ConfigField("docker_reserve_vcpu_hrs", "Docker-only reserve (vCPU-hrs)", "number", 20.0),
+            ConfigField("max_timeout_sec", "Max timeout (seconds)", "number", 1200),
+        ],
+        default_lane={
+            "id": "freestyle",
+            "provider": "freestyle",
+            "label": "Freestyle Pool",
+            "enabled": True,
+            "vms": ["fs-offload", "fs-offload-2"],
+            "max_timeout_sec": 1200,
+            "supports_docker": True,
+            "supports_browser": True,
+            "browser_slots": 1,
+            "job_slots": 2,
+            "monthly_vcpu_hrs_cap": 180.0,
+            "monthly_gib_hrs_cap": 360.0,
+            "docker_reserve_vcpu_hrs": 20.0,
+        },
+    )
+
+    def _api_key(self, lane: dict[str, Any]) -> str:
+        creds = load_credentials(f"freestyle-{lane['id']}") or load_credentials("freestyle")
+        return str(creds.get("api_key") or os.environ.get("FREESTYLE_API_KEY") or "").strip()
+
+    def _env(self, lane: dict[str, Any]) -> dict[str, str]:
+        env = os.environ.copy()
+        key = self._api_key(lane)
+        if key:
+            env["FREESTYLE_API_KEY"] = key
+        return env
+
+    def instances(self, lane: dict[str, Any]) -> list[str]:
+        vms = lane.get("vms")
+        if isinstance(vms, list) and vms:
+            return [str(v).strip() for v in vms if str(v).strip()]
+        if isinstance(vms, str) and vms.strip():
+            return [v.strip() for v in vms.split(",") if v.strip()]
+        return ["fs-offload"]
+
+    def is_configured(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        if not _freestyle_bin():
+            return False, "freestyle CLI not installed"
+        if not self._api_key(lane):
+            return False, "FREESTYLE_API_KEY not configured"
+        return True, "configured"
+
+    def budget_status(self, lane: dict[str, Any], *, uses_docker: bool = False) -> dict[str, Any]:
+        cap = float(lane.get("monthly_vcpu_hrs_cap", 180.0))
+        reserve = float(lane.get("docker_reserve_vcpu_hrs", 20.0))
+        used, _ = ledger.sum_usage("freestyle", "vcpu_hrs", monthly=True)
+        eff_cap = cap if uses_docker else max(0.0, cap - reserve)
+        ok = used < eff_cap
+        return {
+            "ok": ok,
+            "label": f"{used:.1f} / {cap:.0f} vCPU-h mo",
+            "used": round(used, 2),
+            "cap": cap,
+            "unit": "vCPU-h",
+            "pct": round(100.0 * used / cap, 1) if cap > 0 else None,
+            "reason": "" if ok else ("Freestyle monthly cap reached" if uses_docker else "Freestyle reserved for Docker jobs"),
+        }
+
+    def check_ready(
+        self,
+        lane: dict[str, Any],
+        *,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        cwd: str = "",
+    ) -> tuple[bool, str, str | None]:
+        ok, reason = self.is_configured(lane)
+        if not ok:
+            return False, reason, None
+        bud = self.budget_status(lane, uses_docker=uses_docker)
+        if not bud["ok"]:
+            return False, bud["reason"], None
+
+        for vm in self.instances(lane):
+            h_ok, _ = health.check(f"freestyle:{lane['id']}:{vm}")
+            if not h_ok:
+                continue
+            info = slots.inspect_instance_slots(
+                lane["id"],
+                vm,
+                job_slots=int(lane.get("job_slots", 2)),
+                browser_slots=int(lane.get("browser_slots", 1)),
+            )
+            if is_browser:
+                if not info["any_busy"]:
+                    return True, "ready", vm
+            else:
+                if info["browser_busy"] == 0 and info["job_busy"] < info["job_total"]:
+                    jpaths = [slots.slot_lock_path(lane["id"], vm, "job", i) for i in range(1, info["job_total"] + 1)]
+                    if not (cwd and slots.instance_has_active_cwd(jpaths, cwd)):
+                        return True, "ready", vm
+        return False, "all Freestyle VMs busy or unhealthy", None
+
+    def _pause_if_idle(self, lane: dict[str, Any], vm: str) -> None:
+        fs = _freestyle_bin()
+        if not fs:
+            return
+        with slots.lifecycle_lock(f"freestyle-{lane['id']}-{vm}", timeout=30.0) as locked:
+            if not locked:
+                return
+            info = slots.inspect_instance_slots(
+                lane["id"],
+                vm,
+                job_slots=int(lane.get("job_slots", 2)),
+                browser_slots=int(lane.get("browser_slots", 1)),
+            )
+            if not info["any_busy"]:
+                subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, timeout=45, check=False)
+
+    def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
+        t0 = time.monotonic()
+        fs = _freestyle_bin()
+        vm = instance or self.instances(lane)[0]
+        if not fs:
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, 0.0, infra_error=True, reason="freestyle CLI missing")
+
+        lease = slots.try_acquire_slot(
+            lane_id=lane["id"],
+            provider="freestyle",
+            instance=vm,
+            is_browser=req.is_browser,
+            job_slots=int(lane.get("job_slots", 2)),
+            browser_slots=int(lane.get("browser_slots", 1)),
+            exclusive_browser=True,
+            cwd=str(req.workdir),
+            cmd=req.cmd,
+        )
+        if lease is None:
+            return RunResult(EXIT_SLOT_BUSY, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), slot_busy=True, reason="VM busy")
+
+        env = self._env(lane)
+        slug = sync.slugify_project(req.workdir)
+        remote_dir = f"/srv/offload/{slug}"
+        timeout_ms = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200))) * 1000
+
+        try:
+            with lease:
+                with slots.lifecycle_lock(f"freestyle-{lane['id']}-{vm}", timeout=60.0):
+                    subprocess.run([fs, "vm", "start", vm], env=env, capture_output=True, timeout=60, check=False)
+
+                if not req.no_sync:
+                    import base64
+                    tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
+                    b64 = base64.b64encode(tar_bytes).decode("ascii")
+                    sync_cmd = (
+                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && "
+                        f"printf '%s' {shlex.quote(b64)} | base64 -d | tar -xzf - -C \"$_t\" && "
+                        f"rsync -a --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
+                    )
+                    sp = subprocess.run([fs, "vm", "exec", vm, "--timeout-ms", "120000", "--", "bash", "-c", sync_cmd], env=env, capture_output=True, text=True, timeout=140, check=False)
+                    if sp.returncode != 0:
+                        msg = (sp.stderr or sp.stdout or f"exit {sp.returncode}").strip()[:200]
+                        health.record(f"freestyle:{lane['id']}:{vm}", False, msg)
+                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
+
+                script = sync.build_remote_exec_script(
+                    remote_dir,
+                    req.cmd,
+                    install_mode=req.install_mode,
+                    is_browser=req.is_browser,
+                    extra_env=req.extra_env,
+                    cache_root="/srv/caches",
+                    playwright_path="/srv/ms-playwright",
+                )
+                ep = subprocess.run(
+                    [fs, "vm", "exec", vm, "--timeout-ms", str(timeout_ms), "--", "bash", "-c", script],
+                    env=env,
+                    stdout=subprocess.PIPE if req.capture_output else None,
+                    stderr=subprocess.PIPE if req.capture_output else None,
+                    text=req.capture_output,
+                    timeout=int(timeout_ms / 1000) + 45,
+                    check=False,
+                )
+
+                dur = round(time.monotonic() - t0, 2)
+                ledger.record_usage("freestyle", {"vm": vm, "duration_sec": dur, "vcpu_hrs": round((dur / 3600.0) * 4, 5), "gib_hrs": round((dur / 3600.0) * 8, 5), "rc": ep.returncode})
+                health.record(f"freestyle:{lane['id']}:{vm}", True)
+                result = RunResult(
+                    rc=int(ep.returncode),
+                    lane_id=lane["id"],
+                    provider="freestyle",
+                    instance=vm,
+                    duration_sec=dur,
+                    stdout=ep.stdout or "" if req.capture_output else "",
+                    stderr=ep.stderr or "" if req.capture_output else "",
+                )
+            self._pause_if_idle(lane, vm)
+            return result
+        except Exception as exc:
+            health.record(f"freestyle:{lane['id']}:{vm}", False, str(exc))
+            self._pause_if_idle(lane, vm)
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
+
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+        fs = _freestyle_bin()
+        if not fs:
+            return False, "freestyle CLI missing"
+        targets = [instance] if instance else self.instances(lane)
+        paused = []
+        for vm in targets:
+            p = subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, text=True, timeout=45, check=False)
+            if p.returncode == 0:
+                paused.append(vm)
+        return bool(paused), f"Paused {', '.join(paused)}" if paused else "Failed to pause Freestyle VMs"
+
+    def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
+        fs = _freestyle_bin()
+        if not fs:
+            return False, "freestyle CLI missing"
+        vm = instance or self.instances(lane)[0]
+        cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+        p = subprocess.run([fs, "vm", "exec", vm, "--timeout-ms", "60000", "--", "bash", "-c", cmd], env=self._env(lane), capture_output=True, text=True, timeout=75, check=False)
+        if p.returncode == 0:
+            return True, f"Pruned /srv/offload on {vm}"
+        return False, (p.stderr or f"exit {p.returncode}").strip()[:200]
+
+    def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
+        ok, reason = self.is_configured(lane)
+        if not ok:
+            return False, reason
+        fs = _freestyle_bin()
+        vm = self.instances(lane)[0]
+        p = subprocess.run([fs, "vm", "get", vm], env=self._env(lane), capture_output=True, text=True, timeout=15, check=False)
+        if p.returncode == 0:
+            return True, f"Freestyle VM `{vm}` reachable"
+        return False, (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:200]
