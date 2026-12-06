@@ -33,7 +33,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self';",
         )
 
     def _send_json(self, payload: Any, status: int = 200) -> None:
@@ -82,11 +82,17 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         ctype, _ = mimetypes.guess_type(str(target))
+        if target.suffix == ".woff2":
+            ctype = "font/woff2"
+        elif target.suffix == ".svg":
+            ctype = "image/svg+xml"
+        is_text = bool(ctype and (ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml")))
         data = target.read_bytes()
         self.send_response(200)
         self._send_security_headers()
-        self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
+        content_type = f"{ctype}; charset=utf-8" if is_text else (ctype or "application/octet-stream")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "public, max-age=86400" if target.suffix == ".woff2" else "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

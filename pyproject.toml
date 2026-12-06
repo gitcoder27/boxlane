@@ -56,7 +56,7 @@ boxlane-gate = "boxlane.gate:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-boxlane = ["web/*.html", "web/*.css", "web/*.js"]
+boxlane = ["web/*.html", "web/*.css", "web/*.js", "web/fonts/*.woff2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

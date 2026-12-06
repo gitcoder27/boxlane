@@ -3,225 +3,340 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Boxlane — Multi-Lane Agent Compute Router</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2338bdf8' stroke-width='2'%3E%3Crect x='2.5' y='3.5' width='7' height='7' rx='1.8'/%3E%3Crect x='14.5' y='3.5' width='7' height='7' rx='1.8'/%3E%3Crect x='14.5' y='13.5' width='7' height='7' rx='1.8'/%3E%3Cpath d='M9.5 7H14.5M6 10.5V17H14.5'/%3E%3C/svg%3E">
+  <meta name="description" content="Boxlane multi-lane micro-VM and sandbox compute router for AI coding agents.">
+  <title>Boxlane · Multi-Lane Compute Router</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232ec492' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='6' height='6' rx='1.5'/%3E%3Crect x='15' y='4' width='6' height='6' rx='1.5'/%3E%3Crect x='15' y='14' width='6' height='6' rx='1.5'/%3E%3Cpath d='M9 7h6M6 10v7h9'/%3E%3C/svg%3E">
+  <link rel="preload" href="/static/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <div class="ambient-light" aria-hidden="true"></div>
+
   <div class="app-shell">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none">
-            <rect x="2.5" y="3.5" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="2"/>
-            <rect x="14.5" y="3.5" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="2"/>
-            <rect x="14.5" y="13.5" width="7" height="7" rx="1.8" stroke="currentColor" stroke-width="2"/>
-            <path d="M9.5 7H14.5M6 10.5V17H14.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </div>
-        <div>
-          <div class="brand-title">Boxlane <span class="badge-ver">v0.1</span></div>
-          <div class="brand-sub">Multi-lane micro-VM &amp; sandbox compute router</div>
-        </div>
-      </div>
+      <div class="topbar-inner">
+        <a href="#topology" class="brand" id="brandHome" aria-label="Boxlane Home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="2.75" y="3.75" width="6.5" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="14.75" y="3.75" width="6.5" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="14.75" y="13.75" width="6.5" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M9.25 7h5.5M6 10.25V17h8.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="18" cy="7" r="1.25" fill="#2ec492"/>
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-title">Boxlane</span>
+            <span class="brand-ver">v0.1</span>
+          </span>
+        </a>
 
-      <div class="host-pill" id="hostPill" title="Local host health">
-        <span class="dot dot-ok"></span>
-        <span id="hostText">Connecting...</span>
-      </div>
+        <nav class="nav-tabs" id="navTabs" role="tablist" aria-label="Control plane sections">
+          <span class="nav-indicator" id="navIndicator" aria-hidden="true"></span>
+          <button class="tab active" data-tab="topology" role="tab" aria-selected="true">
+            <span>Topology</span>
+            <span class="tab-count" id="pillLanes">0</span>
+          </button>
+          <button class="tab" data-tab="providers" role="tab" aria-selected="false">
+            <span>Providers</span>
+            <span class="tab-count" id="pillProviders">10</span>
+          </button>
+          <button class="tab" data-tab="hooks" role="tab" aria-selected="false">
+            <span>Agent Hooks</span>
+            <span class="tab-count" id="pillHooks">0</span>
+          </button>
+          <button class="tab" data-tab="playground" role="tab" aria-selected="false">
+            <span>Playground</span>
+          </button>
+          <button class="tab" data-tab="history" role="tab" aria-selected="false">
+            <span>History</span>
+          </button>
+        </nav>
 
-      <div class="topbar-actions">
-        <button class="btn btn-ghost" id="btnRefresh" title="Refresh fleet state">↻ Refresh</button>
-        <button class="btn btn-primary" id="btnConnectQuick">+ Connect Provider</button>
+        <div class="topbar-right">
+          <div class="host-telemetry" id="hostPill" title="Local host status">
+            <span class="status-dot dot-ok"></span>
+            <span class="host-text mono" id="hostText">Connecting...</span>
+          </div>
+          <button class="btn-icon" id="btnRefresh" title="Refresh fleet state" aria-label="Refresh fleet state">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16.25 10a6.25 6.25 0 1 1-1.56-4.12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <path d="M16.25 3.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button class="btn btn-primary" id="btnConnectQuick">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>Connect</span>
+          </button>
+        </div>
       </div>
     </header>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="topology" role="tab">
-        <span>Fleet Topology</span>
-        <span class="tab-pill" id="pillLanes">0</span>
-      </button>
-      <button class="tab" data-tab="providers" role="tab">
-        <span>Providers</span>
-        <span class="tab-pill">10</span>
-      </button>
-      <button class="tab" data-tab="hooks" role="tab">
-        <span>Agent Hooks</span>
-        <span class="tab-pill" id="pillHooks">0</span>
-      </button>
-      <button class="tab" data-tab="playground" role="tab">
-        <span>Run Playground</span>
-      </button>
-      <button class="tab" data-tab="history" role="tab">
-        <span>Dispatch History</span>
-      </button>
-    </nav>
-
     <main class="content">
       <!-- 1. FLEET TOPOLOGY -->
-      <section class="panel active" id="tab-topology">
-        <div class="kpi-row" id="kpiRow"></div>
+      <section class="panel active" id="tab-topology" role="tabpanel">
+        <div class="telemetry-ribbon" id="kpiRow"></div>
 
-        <div class="scenario-bar">
-          <div class="scenario-label">Route Simulator:</div>
-          <div class="scenario-pills" id="scenarioPills"></div>
-          <div class="scenario-summary" id="scenarioSummary"></div>
+        <div class="command-bar">
+          <div class="command-bar-left">
+            <span class="command-bar-label">Route simulator</span>
+            <div class="segmented" id="scenarioPills" role="group" aria-label="Workload simulation scenario"></div>
+          </div>
+          <div class="route-readout" id="scenarioSummary"></div>
         </div>
 
         <div class="topology-layout">
-          <div class="topology-stage">
-            <div class="hub-col">
-              <div class="dispatch-hub">
-                <div class="hub-badge">ENTRY POINT</div>
-                <div class="hub-title">boxlane run</div>
-                <div class="hub-meta" id="hubMeta">Priority router · Failover cascade</div>
-                <div class="hub-active" id="hubActive">0 active jobs</div>
-              </div>
-              <div class="hub-legend">
-                <div><span class="dot dot-ok"></span> Ready</div>
-                <div><span class="dot dot-busy"></span> Busy</div>
-                <div><span class="dot dot-warn"></span> Capped / Degraded</div>
-                <div><span class="dot dot-muted"></span> Unconfigured / Off</div>
-              </div>
-            </div>
+          <div class="topology-stage-shell">
+            <div class="topology-stage" id="topologyStage">
+              <div class="hub-col">
+                <div class="dispatch-hub" id="dispatchHub">
+                  <div class="hub-core">
+                    <div class="hub-head">
+                      <span class="hub-icon" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" fill="none">
+                          <path d="M3.5 6.5L7.5 10L3.5 13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                          <path d="M9.5 13.5h6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                        </svg>
+                      </span>
+                      <span class="hub-status-pill" id="hubStatusPill">Ready</span>
+                    </div>
+                    <div class="hub-title mono">boxlane run</div>
+                    <div class="hub-meta" id="hubMeta">Priority router with failover cascade</div>
+                    <div class="hub-footer">
+                      <span class="status-dot dot-ok" id="hubActiveDot"></span>
+                      <span class="hub-active mono" id="hubActive">0 active jobs</span>
+                    </div>
+                  </div>
+                  <span class="hub-port" id="hubPort" aria-hidden="true"></span>
+                </div>
 
-            <div class="conduit-col" aria-hidden="true">
-              <svg id="conduitSvg" class="conduit-svg"></svg>
-            </div>
+                <div class="hub-legend" aria-label="Lane status key">
+                  <div class="legend-item"><span class="status-dot dot-ok"></span><span>Ready</span></div>
+                  <div class="legend-item"><span class="status-dot dot-busy"></span><span>Busy</span></div>
+                  <div class="legend-item"><span class="status-dot dot-warn"></span><span>Capped or degraded</span></div>
+                  <div class="legend-item"><span class="status-dot dot-muted"></span><span>Disabled or unset</span></div>
+                </div>
+              </div>
 
-            <div class="lanes-col" id="lanesGrid"></div>
+              <div class="conduit-col" aria-hidden="true">
+                <svg id="conduitSvg" class="conduit-svg"></svg>
+              </div>
+
+              <div class="lanes-col" id="lanesGrid"></div>
+            </div>
           </div>
 
-          <aside class="inspector" id="laneInspector">
+          <aside class="inspector" id="laneInspector" aria-label="Lane inspector">
             <div class="inspector-empty">
-              <div class="inspector-empty-title">Lane Inspector</div>
-              <p>Click any lane card to inspect live instances, circuit-breaker health, budgets, edit limits, test connectivity, or run provisioning.</p>
+              <div class="inspector-empty-title">Lane inspector</div>
+              <p>Select any lane module to inspect telemetry, credentials, timeout limits, and lifecycle operations.</p>
             </div>
           </aside>
         </div>
 
-        <div class="card active-jobs-card">
-          <div class="card-head">
-            <h3>Active Jobs</h3>
-            <span class="muted" id="activeJobsCount">0 running</span>
+        <section class="surface-block active-jobs-block" aria-label="Live active jobs">
+          <div class="surface-head">
+            <div class="surface-head-left">
+              <h3>Active jobs</h3>
+              <span class="meta-mono" id="activeJobsCount">0 running</span>
+            </div>
+            <button class="btn-link" id="btnOpenPlayground">
+              <span>Open playground</span>
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M5.5 3.5h7v7M12.25 3.75L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
           </div>
           <div id="activeJobsList" class="jobs-list"></div>
-        </div>
+        </section>
       </section>
 
       <!-- 2. PROVIDERS STUDIO -->
-      <section class="panel" id="tab-providers">
-        <div class="section-head">
-          <div>
-            <h2>Provider Catalog</h2>
-            <p class="muted">Connect any combination of cloud sandboxes, micro-VMs, or your own SSH servers. Credentials are stored locally with <code>chmod 600</code> and never echoed back.</p>
+      <section class="panel" id="tab-providers" role="tabpanel">
+        <div class="view-header">
+          <div class="view-header-copy">
+            <h2>Provider catalog</h2>
+            <p class="view-sub">Connect cloud micro-VMs, serverless burst pools, or your own SSH hosts. Credentials stay local with <code>chmod 600</code> and are never echoed by the API.</p>
           </div>
-          <div class="filter-pills" id="providerFilterPills">
-            <button class="pill active" data-cat="all">All (10)</button>
-            <button class="pill" data-cat="ssh">SSH / BYO</button>
-            <button class="pill" data-cat="cloud-vm">Cloud VMs</button>
-            <button class="pill" data-cat="sandbox">Sandboxes</button>
-            <button class="pill" data-cat="serverless">Serverless</button>
+          <div class="security-note">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.75" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <span>Local-only vault · chmod 600</span>
           </div>
         </div>
+
+        <div class="catalog-toolbar">
+          <div class="search-field">
+            <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.25" cy="7.25" r="4.5" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M10.75 10.75L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <input type="search" id="providerSearch" class="search-input" placeholder="Search providers, specs, Docker, Firecracker..." autocomplete="off">
+            <kbd class="kbd-hint">/</kbd>
+          </div>
+
+          <div class="catalog-toolbar-right">
+            <div class="segmented" id="providerFilterPills" role="group" aria-label="Filter providers by category">
+              <button class="seg-btn active" data-cat="all">All <span class="seg-num">10</span></button>
+              <button class="seg-btn" data-cat="cloud-vm">Cloud VMs</button>
+              <button class="seg-btn" data-cat="sandbox">Sandboxes</button>
+              <button class="seg-btn" data-cat="serverless">Serverless</button>
+              <button class="seg-btn" data-cat="ssh">SSH / BYO</button>
+              <button class="seg-btn" data-cat="local">Local</button>
+            </div>
+          </div>
+        </div>
+
         <div class="catalog-grid" id="catalogGrid"></div>
       </section>
 
       <!-- 3. AGENT HOOKS -->
-      <section class="panel" id="tab-hooks">
-        <div class="section-head">
-          <div>
-            <h2>AI Agent Auto-Offload Hooks</h2>
-            <p class="muted">Install Boxlane's <code>PreToolUse</code> gate so agents automatically offload heavy builds, full test suites, and Playwright runs while keeping fast single-file &amp; localhost checks local.</p>
+      <section class="panel" id="tab-hooks" role="tabpanel">
+        <div class="view-header">
+          <div class="view-header-copy">
+            <h2>Agent offload hooks</h2>
+            <p class="view-sub">Install Boxlane's <code>PreToolUse</code> gate so coding agents automatically route heavy builds, full test suites, and Playwright runs off your laptop while fast targeted checks stay local.</p>
           </div>
         </div>
+
         <div class="hooks-grid" id="hooksGrid"></div>
 
-        <div class="card sim-card">
-          <div class="card-head">
-            <h3>Hook Rewrite Simulator</h3>
-            <span class="muted">Test how Boxlane classifies any agent shell command</span>
+        <section class="surface-block sim-block">
+          <div class="surface-head">
+            <div class="surface-head-left">
+              <h3>Hook rewrite simulator</h3>
+              <span class="meta-text">Inspect how Boxlane classifies any shell command before execution</span>
+            </div>
           </div>
-          <div class="sim-controls">
-            <input type="text" id="hookSimInput" class="input mono" value="npx playwright test --workers=2" placeholder="Enter a shell command...">
+
+          <div class="prompt-bar">
+            <span class="prompt-glyph mono" aria-hidden="true">$</span>
+            <input type="text" id="hookSimInput" class="prompt-input mono" value="npx playwright test --workers=2" placeholder="Enter any shell command to test classification...">
             <button class="btn btn-primary" id="btnHookSim">Simulate</button>
           </div>
-          <div class="sim-presets" id="hookSimPresets">
-            <button class="chip" data-cmd="npx playwright test --workers=2">Playwright E2E</button>
-            <button class="chip" data-cmd="npm run build">Full build</button>
-            <button class="chip" data-cmd="pytest -q > /tmp/test.log 2>&1">Pytest + log pipe</button>
-            <button class="chip" data-cmd="pytest tests/test_core.py">Single test file</button>
-            <button class="chip" data-cmd="curl http://127.0.0.1:3000/health">Localhost curl</button>
-            <button class="chip" data-cmd="git status">Git status</button>
+
+          <div class="preset-row" id="hookSimPresets">
+            <button class="preset-chip" data-cmd="npx playwright test --workers=2">Playwright E2E</button>
+            <button class="preset-chip" data-cmd="npm run build">Full build</button>
+            <button class="preset-chip" data-cmd="pytest -q > /tmp/test.log 2>&1">Pytest + log pipe</button>
+            <button class="preset-chip" data-cmd="pytest tests/test_core.py">Single test file</button>
+            <button class="preset-chip" data-cmd="curl http://127.0.0.1:3000/health">Localhost curl</button>
+            <button class="preset-chip" data-cmd="git status">Git status</button>
           </div>
+
           <div class="sim-output" id="hookSimOutput"></div>
-        </div>
+        </section>
       </section>
 
       <!-- 4. RUN PLAYGROUND -->
-      <section class="panel" id="tab-playground">
-        <div class="section-head">
-          <div>
-            <h2>Fleet Run Playground</h2>
-            <p class="muted">Dispatch a live command through the Boxlane router and inspect lane selection, duration, exit code, and output.</p>
+      <section class="panel" id="tab-playground" role="tabpanel">
+        <div class="view-header">
+          <div class="view-header-copy">
+            <h2>Run playground</h2>
+            <p class="view-sub">Dispatch a live shell command through the Boxlane router and inspect lane selection, exit code, timing, and stream output.</p>
           </div>
         </div>
-        <div class="card playground-card">
-          <div class="form-row">
-            <label class="field grow">
-              <span>Command</span>
-              <input type="text" id="pgCmd" class="input mono" value="uname -a && nproc" placeholder="e.g. pytest -q or npm run build">
-            </label>
-            <label class="field">
-              <span>Pin Lane (optional)</span>
-              <select id="pgLane" class="input"></select>
-            </label>
-            <label class="field small">
-              <span>Timeout (s)</span>
-              <input type="number" id="pgTimeout" class="input mono" value="60" min="5" max="1800">
-            </label>
+
+        <section class="surface-block playground-block">
+          <div class="prompt-bar prompt-bar-lg">
+            <span class="prompt-glyph mono" aria-hidden="true">$</span>
+            <input type="text" id="pgCmd" class="prompt-input mono" value="uname -a && nproc" placeholder="e.g. pytest -q or npm run build">
+            <button class="btn btn-primary" id="btnPgRun">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M5 3.5l7.5 4.5L5 12.5V3.5z" fill="currentColor"/>
+              </svg>
+              <span>Dispatch</span>
+            </button>
           </div>
-          <div class="form-row align-center">
-            <label class="check"><input type="checkbox" id="pgBrowser"> Browser workload</label>
-            <label class="check"><input type="checkbox" id="pgDocker"> Requires Docker</label>
-            <label class="check"><input type="checkbox" id="pgNoSync" checked> Skip workspace sync (fast smoke test)</label>
-            <div class="spacer"></div>
-            <button class="btn btn-primary" id="btnPgRun">▶ Dispatch Command</button>
+
+          <div class="pg-controls">
+            <div class="pg-select-group">
+              <label class="inline-field">
+                <span class="inline-label">Target lane</span>
+                <select id="pgLane" class="input select-input"></select>
+              </label>
+              <label class="inline-field inline-field-sm">
+                <span class="inline-label">Timeout (s)</span>
+                <input type="number" id="pgTimeout" class="input mono" value="60" min="5" max="1800">
+              </label>
+            </div>
+
+            <div class="pg-toggles">
+              <label class="switch-label">
+                <input type="checkbox" id="pgBrowser" class="switch-input">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span>Browser workload</span>
+              </label>
+              <label class="switch-label">
+                <input type="checkbox" id="pgDocker" class="switch-input">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span>Requires Docker</span>
+              </label>
+              <label class="switch-label">
+                <input type="checkbox" id="pgNoSync" class="switch-input" checked>
+                <span class="switch-track" aria-hidden="true"></span>
+                <span>Skip workspace sync</span>
+              </label>
+            </div>
           </div>
-          <div class="pg-presets">
-            <button class="chip" data-pg="uname -a && nproc">System &amp; CPU</button>
-            <button class="chip" data-pg="python3 --version && node -v">Toolchain versions</button>
-            <button class="chip" data-pg="echo 'Hello from Boxlane fleet!' && date -u">Smoke test</button>
+
+          <div class="preset-row pg-presets">
+            <span class="preset-label">Presets</span>
+            <button class="preset-chip" data-pg="uname -a && nproc">System &amp; CPU</button>
+            <button class="preset-chip" data-pg="python3 --version && node -v">Toolchain versions</button>
+            <button class="preset-chip" data-pg="echo 'Hello from Boxlane fleet!' && date -u">Smoke test</button>
+            <button class="preset-chip" data-pg="df -h / && free -h">Disk &amp; memory</button>
           </div>
-          <div class="pg-result" id="pgResult" hidden></div>
-        </div>
+
+          <div class="terminal-shell">
+            <div class="pg-empty" id="pgEmpty">
+              <span class="mono">Ready to dispatch.</span>
+              <span>Select a preset or run any shell command above. Press <kbd class="kbd-hint">Ctrl</kbd>+<kbd class="kbd-hint">Enter</kbd> to execute.</span>
+            </div>
+            <div class="pg-result" id="pgResult" hidden></div>
+          </div>
+        </section>
       </section>
 
       <!-- 5. DISPATCH HISTORY -->
-      <section class="panel" id="tab-history">
-        <div class="section-head">
-          <div>
-            <h2>Dispatch History &amp; Load Balancing</h2>
-            <p class="muted">Every job executed across your fleet is logged locally to <code>events.jsonl</code> with full spillover provenance.</p>
+      <section class="panel" id="tab-history" role="tabpanel">
+        <div class="view-header">
+          <div class="view-header-copy">
+            <h2>Dispatch history</h2>
+            <p class="view-sub">Every routed execution is recorded locally in <code>events.jsonl</code> with complete failover provenance.</p>
           </div>
-          <div class="filter-pills" id="historyRangePills">
-            <button class="pill" data-range="3600">1h</button>
-            <button class="pill active" data-range="21600">6h</button>
-            <button class="pill" data-range="86400">24h</button>
-            <button class="pill" data-range="604800">7d</button>
+          <div class="segmented" id="historyRangePills" role="group" aria-label="History time window">
+            <button class="seg-btn" data-range="3600">1h</button>
+            <button class="seg-btn active" data-range="21600">6h</button>
+            <button class="seg-btn" data-range="86400">24h</button>
+            <button class="seg-btn" data-range="604800">7d</button>
           </div>
         </div>
-        <div class="kpi-row" id="histKpis"></div>
-        <div class="card">
-          <div class="card-head">
-            <h3>Lane Distribution</h3>
+
+        <div class="telemetry-ribbon" id="histKpis"></div>
+
+        <section class="surface-block">
+          <div class="surface-head">
+            <div class="surface-head-left">
+              <h3>Lane distribution</h3>
+              <span class="meta-text">Share of completed dispatches in selected window</span>
+            </div>
           </div>
           <div id="histShares" class="shares-list"></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h3>Recent Dispatches</h3>
-            <span class="muted" id="histCount">0 runs</span>
+        </section>
+
+        <section class="surface-block">
+          <div class="surface-head">
+            <div class="surface-head-left">
+              <h3>Recent dispatches</h3>
+              <span class="meta-mono" id="histCount">0 runs</span>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -238,26 +353,33 @@
               <tbody id="histTableBody"></tbody>
             </table>
           </div>
-        </div>
+        </section>
       </section>
     </main>
   </div>
 
-  <!-- CONNECT PROVIDER MODAL -->
-  <div class="modal-backdrop" id="connectModal" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-      <div class="modal-head">
-        <div>
-          <h3 id="modalTitle">Connect Provider</h3>
-          <div class="muted" id="modalSub"></div>
+  <!-- SLIDE-OVER CONNECT PROVIDER DRAWER -->
+  <div class="drawer-backdrop" id="connectModal" hidden>
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="drawer-head">
+        <div class="drawer-title-group">
+          <div class="drawer-icon" id="modalIcon" aria-hidden="true"></div>
+          <div>
+            <h3 id="modalTitle">Connect provider</h3>
+            <div class="drawer-sub" id="modalSub"></div>
+          </div>
         </div>
-        <button class="btn-icon" id="modalClose" aria-label="Close">✕</button>
+        <button class="btn-icon" id="modalClose" aria-label="Close drawer">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
-      <form id="connectForm" class="modal-body"></form>
+      <form id="connectForm" class="drawer-form"></form>
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack"></div>
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>
