@@ -93,11 +93,20 @@ class InstaBoxProvider(ProviderDriver):
             return False, "box name not configured"
         return True, "CLI installed"
 
-    def _get_info(self, lane: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    _info_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None, str]] = {}
+
+    def _get_info(self, lane: dict[str, Any], *, max_age_sec: float = 30.0) -> tuple[dict[str, Any] | None, str]:
         ib = _instabox_bin()
         if not ib:
             return None, "instabox CLI missing"
         box = self.instances(lane)[0]
+        cfg_dir = str(lane.get("config_dir") or "")
+        cache_key = (box, cfg_dir)
+        now = time.monotonic()
+        if max_age_sec > 0 and cache_key in self._info_cache:
+            ts, cached_info, cached_err = self._info_cache[cache_key]
+            if (now - ts) < max_age_sec:
+                return cached_info, cached_err
         try:
             p = subprocess.run(
                 [ib, "get", box, "--json"],
@@ -108,10 +117,16 @@ class InstaBoxProvider(ProviderDriver):
                 check=False,
             )
             if p.returncode != 0:
-                return None, (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:180]
-            return json.loads(p.stdout), ""
+                err = (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:180]
+                self._info_cache[cache_key] = (now, None, err)
+                return None, err
+            info = json.loads(p.stdout)
+            self._info_cache[cache_key] = (now, info, "")
+            return info, ""
         except Exception as exc:
-            return None, str(exc)
+            err = str(exc)
+            self._info_cache[cache_key] = (now, None, err)
+            return None, err
 
     def check_ready(
         self,
@@ -278,7 +293,7 @@ class InstaBoxProvider(ProviderDriver):
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
 
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
-        info, err = self._get_info(lane)
+        info, err = self._get_info(lane, max_age_sec=0.0)
         if info is None:
             return False, err
         state = info.get("status") or info.get("state") or "ok"
