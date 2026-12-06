@@ -238,6 +238,14 @@ class SimularBoxProvider(ProviderDriver):
                 else:
                     text_out = str(e_res)
                 rc = 0 if ok_e else 1
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
+                    ok_p, p_res = _mcp_call(key, "shell", {"box": box, "command": pack_cmd, "timeout_s": 120}, timeout=140)
+                    if ok_p and isinstance(p_res, dict):
+                        b64_text = "\n".join(c.get("text", "") for c in p_res.get("content", []) if isinstance(c, dict))
+                        sync.unpack_pull_base64(b64_text, req.workdir, specs)
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": rc})
                 health.record(f"simular:{lane['id']}:{box}", True)

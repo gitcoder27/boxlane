@@ -160,6 +160,13 @@ class E2BProvider(ProviderDriver):
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
                 res = sbx.commands.run(script, timeout=timeout)
                 rc = int(getattr(res, "exit_code", 0))
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
+                    pres = sbx.commands.run(pack_cmd, timeout=120)
+                    if int(getattr(pres, "exit_code", 1)) == 0:
+                        sync.unpack_pull_base64(str(getattr(pres, "stdout", "") or ""), req.workdir, specs)
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("e2b", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
                 health.record(f"e2b:{lane['id']}:{sb_name}", True)

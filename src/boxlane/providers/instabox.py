@@ -10,18 +10,23 @@ import subprocess
 import time
 from typing import Any
 
-from boxlane import health, slots, sync
+from boxlane import health, platform as bl_platform, slots, sync
 from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
 from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
 from boxlane.security import load_credentials
 
 
 def _instabox_bin() -> str | None:
-    return shutil.which("instabox")
+    return bl_platform.find_executable("instabox")
 
 
 def _instabox_env(lane: dict[str, Any], creds: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
+    ib = _instabox_bin()
+    if ib:
+        ib_dir = os.path.dirname(ib)
+        if ib_dir and ib_dir not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = f"{ib_dir}{os.pathsep}{env.get('PATH', '')}"
     cfg_dir = str(lane.get("config_dir") or creds.get("config_dir") or "").strip()
     if cfg_dir:
         expanded = os.path.expanduser(cfg_dir)
@@ -152,6 +157,28 @@ class InstaBoxProvider(ProviderDriver):
                     return False, "cooldown active", None
             except ValueError:
                 pass
+        # Respect min_runway_min before session cooldown triggers
+        min_rw = float(lane.get("min_runway_min", 10.0) or 0.0)
+        if min_rw > 0:
+            rem_min = None
+            for key in ("remaining_minutes", "runway_minutes", "session_remaining_min"):
+                val = box_info.get(key)
+                if isinstance(val, (int, float)):
+                    rem_min = float(val)
+                    break
+            if rem_min is None:
+                for key in ("remaining_seconds", "session_remaining_sec"):
+                    val = box_info.get(key)
+                    if isinstance(val, (int, float)):
+                        rem_min = float(val) / 60.0
+                        break
+            if rem_min is None:
+                max_m = box_info.get("max_runtime_minutes") or box_info.get("session_limit_minutes")
+                used_m = box_info.get("runtime_minutes") or box_info.get("uptime_minutes")
+                if isinstance(max_m, (int, float)) and isinstance(used_m, (int, float)):
+                    rem_min = float(max_m) - float(used_m)
+            if rem_min is not None and rem_min < min_rw:
+                return False, f"low runway ({rem_min:.1f}m < {min_rw:.0f}m)", None
         return True, "ready", box
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:

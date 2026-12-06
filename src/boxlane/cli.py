@@ -101,14 +101,19 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     paths.ensure_dirs()
     if args.import_legacy:
-        legacy = paths.home_dir() / ".config" / "vps-offload" / "routing.json"
-        if not legacy.is_file():
-            print(f"Legacy routing file not found at {legacy}")
+        from boxlane.migrate import migrate_legacy_vps
+        try:
+            rep = migrate_legacy_vps()
+        except FileNotFoundError as exc:
+            print(str(exc))
             return 1
-        data = json.loads(legacy.read_text(encoding="utf-8"))
-        cfg = config.load_config(legacy)
-        out = config.save_config(cfg)
-        print(f"Imported {len(cfg['lanes'])} lanes from {legacy} -> {out}")
+        print(
+            f"Migrated legacy VPS offload -> {paths.routing_config_path()}: "
+            f"{rep['lanes_imported']} lanes, "
+            f"{len(rep['credentials_imported'])} credential sets ({', '.join(rep['credentials_imported']) or 'none'}), "
+            f"{len(rep['ledgers_imported'])} usage ledgers, "
+            f"{rep['events_imported']} history events."
+        )
         return 0
 
     cfg = config.load_config()

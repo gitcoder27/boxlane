@@ -161,6 +161,13 @@ class DaytonaProvider(ProviderDriver):
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
                 res = sb.process.exec(script, timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200))))
                 rc = int(getattr(res, "exit_code", 0))
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
+                    pres = sb.process.exec(pack_cmd, timeout=120)
+                    if int(getattr(pres, "exit_code", 1)) == 0:
+                        sync.unpack_pull_base64(str(getattr(pres, "result", "") or ""), req.workdir, specs)
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("daytona", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
                 health.record(f"daytona:{lane['id']}:{sb_name}", True)

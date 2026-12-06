@@ -223,6 +223,31 @@ def parse_pull_specs(pull_args: list[str] | None) -> list[tuple[str, str]]:
     return out
 
 
+def build_pull_pack_cmd(remote_dir: str, specs: list[tuple[str, str]], *, base64_output: bool = False) -> str:
+    """Build a POSIX shell command that archives requested remote paths into a tar.gz (optionally base64-encoded)."""
+    parts = [f"cd {shlex.quote(remote_dir)}", "_ptmp=$(mktemp -d)"]
+    for idx, (remote_rel, _) in enumerate(specs):
+        parts.append(f"if [ -e {shlex.quote(remote_rel)} ]; then cp -a {shlex.quote(remote_rel)} \"$_ptmp/pull_{idx}\"; fi")
+    if base64_output:
+        parts.append("tar -czf - -C \"$_ptmp\" . | base64 -w 0; rc=$?; rm -rf \"$_ptmp\"; exit $rc")
+    else:
+        parts.append("tar -czf - -C \"$_ptmp\" .; rc=$?; rm -rf \"$_ptmp\"; exit $rc")
+    return " && ".join(parts[:-1]) + "; " + parts[-1]
+
+
+def unpack_pull_base64(b64_text: str, dest_root: pathlib.Path, specs: list[tuple[str, str]]) -> int:
+    """Decode base64-encoded pull tarball and extract safely into local destinations."""
+    import base64
+    raw_text = "".join((b64_text or "").split())
+    if not raw_text:
+        return 0
+    try:
+        tar_bytes = base64.b64decode(raw_text, validate=False)
+    except Exception:
+        return 0
+    return unpack_pull_tar(tar_bytes, dest_root, specs)
+
+
 def unpack_pull_tar(tar_bytes: bytes, dest_root: pathlib.Path, specs: list[tuple[str, str]]) -> int:
     """Safely extract pulled artifact tarball (matching pull_0, pull_1, ... archive entries) into local destinations."""
     extracted = 0

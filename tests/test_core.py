@@ -165,3 +165,46 @@ def test_config_crud_and_ledger_summary():
     assert summary["total"] == 1
     assert summary["spillovers"] == 1
     assert "secret999" not in summary["events"][0]["cmd"]
+
+
+def test_pull_base64_and_legacy_vps_migration(tmp_path: pathlib.Path):
+    import base64
+    import json
+    from boxlane import migrate
+
+    # Verify base64 artifact pull unpacking
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("pull_0")
+        ti.size = 5
+        tf.addfile(ti, io.BytesIO(b"hello"))
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    out_dir = tmp_path / "dest"
+    out_dir.mkdir()
+    assert sync.unpack_pull_base64(b64, out_dir, [("a.txt", "sub/a.txt")]) == 1
+    assert (out_dir / "sub" / "a.txt").read_text() == "hello"
+
+    # Verify legacy vps-offload migration (routing + creds + usage + events)
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "vps-offload").mkdir(parents=True)
+    (fake_home / ".config" / "e2b-offload").mkdir(parents=True)
+    (fake_home / ".local" / "state" / "e2b-offload").mkdir(parents=True)
+    (fake_home / ".local" / "state" / "vps-offload").mkdir(parents=True)
+    (fake_home / ".config" / "vps-offload" / "routing.json").write_text(
+        json.dumps({"version": 1, "stages": [{"id": "e2b", "kind": "e2b", "enabled": True}, {"id": "local", "kind": "local", "enabled": True}]})
+    )
+    (fake_home / ".config" / "e2b-offload" / "api_key").write_text("e2b_test_secret_98765\n")
+    (fake_home / ".local" / "state" / "e2b-offload" / "usage.jsonl").write_text(json.dumps({"est_usd": 12.5}) + "\n")
+    (fake_home / ".local" / "state" / "vps-offload" / "events.jsonl").write_text(
+        json.dumps({"tier": "e2b", "stage_id": "e2b", "rc": 0, "duration_sec": 3.2, "cmd": "pytest", "ended": 1700000000}) + "\n"
+    )
+
+    rep = migrate.migrate_legacy_vps(base_home=fake_home)
+    assert rep["lanes_imported"] == 2
+    assert "e2b" in rep["credentials_imported"]
+    assert "e2b" in rep["ledgers_imported"]
+    assert rep["events_imported"] == 1
+    assert security.load_credentials("e2b")["api_key"] == "e2b_test_secret_98765"
+    assert ledger.sum_usage("e2b", "est_usd", monthly=False)[0] == 12.5
+    assert config.get_lane("e2b")["template"] == "vps-offload-base"
+

@@ -1,0 +1,25 @@
+# Boxlane Control Plane systemd user service
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/boxlane-ui.service ~/.config/systemd/user/boxlane-ui.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now boxlane-ui.service
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=Boxlane Control Plane Web UI & Compute Router API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/boxlane-prod
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/boxlane ui --host 127.0.0.1 --port 8796
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

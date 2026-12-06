@@ -9,7 +9,7 @@ import subprocess
 import time
 from typing import Any
 
-from boxlane import health, ledger, slots, sync
+from boxlane import health, ledger, platform as bl_platform, slots, sync
 from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
 from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
 from boxlane.security import load_credentials
@@ -23,7 +23,7 @@ MACHINE_CORES = {
 
 
 def _gh_bin() -> str | None:
-    return shutil.which("gh")
+    return bl_platform.find_executable("gh")
 
 
 class CodespacesProvider(ProviderDriver):
@@ -211,6 +211,19 @@ class CodespacesProvider(ProviderDriver):
                     timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1800))) + 45,
                     check=False,
                 )
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=False)
+                    pp = subprocess.run(
+                        [gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-c", pack_cmd],
+                        env=env,
+                        capture_output=True,
+                        timeout=140,
+                        check=False,
+                    )
+                    if pp.returncode == 0 and pp.stdout:
+                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("codespaces", {"codespace": cs_name, "duration_sec": dur, "core_hrs": round((dur / 3600.0) * cores, 5), "rc": ep.returncode})
                 health.record(f"codespaces:{lane['id']}", True)

@@ -8,14 +8,14 @@ import subprocess
 import time
 from typing import Any
 
-from boxlane import health, ledger, slots, sync
+from boxlane import health, ledger, platform as bl_platform, slots, sync
 from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
 from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
 from boxlane.security import load_credentials
 
 
 def _freestyle_bin() -> str | None:
-    return shutil.which("freestyle")
+    return bl_platform.find_executable("freestyle")
 
 
 class FreestyleProvider(ProviderDriver):
@@ -67,6 +67,11 @@ class FreestyleProvider(ProviderDriver):
 
     def _env(self, lane: dict[str, Any]) -> dict[str, str]:
         env = os.environ.copy()
+        fs = _freestyle_bin()
+        if fs:
+            fs_dir = os.path.dirname(fs)
+            if fs_dir and fs_dir not in env.get("PATH", "").split(os.pathsep):
+                env["PATH"] = f"{fs_dir}{os.pathsep}{env.get('PATH', '')}"
         key = self._api_key(lane)
         if key:
             env["FREESTYLE_API_KEY"] = key
@@ -218,6 +223,20 @@ class FreestyleProvider(ProviderDriver):
                     timeout=int(timeout_ms / 1000) + 45,
                     check=False,
                 )
+
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
+                    pp = subprocess.run(
+                        [fs, "vm", "exec", vm, "--timeout-ms", "120000", "--", "bash", "-c", pack_cmd],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=140,
+                        check=False,
+                    )
+                    if pp.returncode == 0 and pp.stdout:
+                        sync.unpack_pull_base64(pp.stdout, req.workdir, specs)
 
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("freestyle", {"vm": vm, "duration_sec": dur, "vcpu_hrs": round((dur / 3600.0) * 4, 5), "gib_hrs": round((dur / 3600.0) * 8, 5), "rc": ep.returncode})

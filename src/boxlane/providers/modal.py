@@ -11,7 +11,7 @@ import time
 import tomllib
 from typing import Any
 
-from boxlane import health, ledger, slots, sync
+from boxlane import health, ledger, platform as bl_platform, slots, sync
 from boxlane.health import EXIT_INFRA_UNAVAILABLE, EXIT_SLOT_BUSY
 from boxlane.paths import home_dir, provider_state_file
 from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, ProviderMeta, RunRequest, RunResult
@@ -325,7 +325,7 @@ class ModalProvider(ProviderDriver):
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "modal", prof, dur, infra_error=True, stderr=str(exc), reason=str(exc))
 
     def provision(self, lane: dict[str, Any]) -> tuple[bool, str]:
-        modal_bin = shutil.which("modal")
+        modal_bin = bl_platform.find_executable("modal")
         if not modal_bin:
             return False, "`modal` CLI not found (`pip install boxlane[modal]`)"
         app_name = str(lane.get("app_name") or "boxlane-offload")
@@ -354,7 +354,7 @@ class ModalProvider(ProviderDriver):
         ok, reason = self.is_configured(lane)
         if not ok:
             return False, reason
-        modal_bin = shutil.which("modal")
+        modal_bin = bl_platform.find_executable("modal")
         if not modal_bin:
             return True, f"Credentials found for {len(self.instances(lane))} profile(s) (install `modal` SDK to deploy/run)"
         prof = self.instances(lane)[0]

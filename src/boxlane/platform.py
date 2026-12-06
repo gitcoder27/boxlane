@@ -1,6 +1,7 @@
 """Cross-platform host telemetry & OS helpers (Linux + macOS)."""
 from __future__ import annotations
 
+import glob
 import os
 import platform
 import shutil
@@ -135,3 +136,23 @@ def low_priority_prefix(nice_level: int = 10, idle_io: bool = True) -> list[str]
     if shutil.which("nice"):
         prefix.extend(["nice", "-n", str(int(nice_level))])
     return prefix
+
+
+def find_executable(name: str) -> str | None:
+    """Locate a CLI binary on PATH, ~/.local/bin, ~/.bun/bin, or nvm node bin dirs (systemd-safe)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".local", "bin", name),
+        os.path.join(home, ".bun", "bin", name),
+        os.path.join("/usr/local/bin", name),
+    ]
+    nvm_matches = sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin", name)), reverse=True)
+    candidates.extend(nvm_matches)
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
