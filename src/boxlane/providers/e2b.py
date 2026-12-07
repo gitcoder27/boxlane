@@ -218,6 +218,74 @@ class E2BProvider(ProviderDriver):
         except Exception as exc:
             return False, f"E2B template build failed: {exc}"
 
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+        api_key = self._api_key(lane)
+        if not api_key:
+            return False, "E2B_API_KEY not configured"
+        try:
+            from e2b import Sandbox  # type: ignore
+        except ImportError:
+            return False, "e2b SDK not installed (`pip install boxlane[e2b]`)"
+        targets = {instance} if instance else set(self.instances(lane))
+        paused: list[str] = []
+        try:
+            listed = Sandbox.list(api_key=api_key)
+            items = listed.next_items() if hasattr(listed, "next_items") else list(listed)
+            for item in items:
+                meta = getattr(item, "metadata", None) or {}
+                bname = meta.get("boxlane_name")
+                sid = getattr(item, "sandbox_id", None)
+                if not sid:
+                    continue
+                if targets and bname and bname not in targets:
+                    continue
+                try:
+                    sbx = Sandbox.connect(sid, api_key=api_key)
+                    if hasattr(sbx, "beta_pause"):
+                        sbx.beta_pause()
+                    else:
+                        sbx.kill()
+                    paused.append(bname or sid)
+                except Exception:
+                    continue
+            if paused:
+                return True, f"Paused E2B sandbox(es): {', '.join(paused)}"
+            return True, "No running E2B sandboxes needed pausing (already idle)"
+        except Exception as exc:
+            return False, str(exc)[:200]
+
+    def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
+        api_key = self._api_key(lane)
+        if not api_key:
+            return False, "E2B_API_KEY not configured"
+        try:
+            from e2b import Sandbox  # type: ignore
+        except ImportError:
+            return False, "e2b SDK not installed (`pip install boxlane[e2b]`)"
+        targets = {instance} if instance else set(self.instances(lane))
+        cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+        pruned: list[str] = []
+        try:
+            listed = Sandbox.list(api_key=api_key)
+            items = listed.next_items() if hasattr(listed, "next_items") else list(listed)
+            for item in items:
+                meta = getattr(item, "metadata", None) or {}
+                bname = meta.get("boxlane_name")
+                sid = getattr(item, "sandbox_id", None)
+                if not sid or (targets and bname and bname not in targets):
+                    continue
+                try:
+                    sbx = Sandbox.connect(sid, api_key=api_key)
+                    sbx.commands.run(cmd, timeout=60)
+                    pruned.append(bname or sid)
+                except Exception:
+                    continue
+            if pruned:
+                return True, f"Pruned /srv/offload on E2B sandbox(es): {', '.join(pruned)}"
+            return True, "No active E2B sandboxes to prune (ephemeral micro-VMs start clean)"
+        except Exception as exc:
+            return False, str(exc)[:200]
+
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
         api_key = self._api_key(lane)
         if not api_key:

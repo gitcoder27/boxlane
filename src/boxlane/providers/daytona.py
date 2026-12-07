@@ -243,6 +243,37 @@ class DaytonaProvider(ProviderDriver):
         except Exception as exc:
             return False, f"Daytona provisioning failed: {exc}"
 
+    def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
+        api_key = self._api_key(lane)
+        if not api_key:
+            return False, "DAYTONA_API_KEY missing"
+        try:
+            from daytona import Daytona, DaytonaConfig  # type: ignore
+        except ImportError:
+            return False, "daytona SDK not installed (`pip install boxlane[daytona]`)"
+        try:
+            client = Daytona(DaytonaConfig(api_key=api_key))
+            api = getattr(client, "v0", client)
+            sb_name = instance or self.instances(lane)[0]
+            sb = next((s for s in api.list() if getattr(s, "name", None) == sb_name), None)
+            if sb is None:
+                return False, f"Sandbox `{sb_name}` not found"
+            was_stopped = str(getattr(sb, "state", "")).lower() != "started"
+            if was_stopped:
+                api.start(sb, timeout=60)
+            cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+            res = sb.process.exec(cmd, timeout=60)
+            if was_stopped:
+                try:
+                    api.stop(sb, timeout=45)
+                except Exception:
+                    pass
+            if int(getattr(res, "exit_code", 0)) == 0:
+                return True, f"Pruned /srv/offload on Daytona sandbox `{sb_name}`"
+            return False, str(getattr(res, "result", "") or "prune failed")[:200]
+        except Exception as exc:
+            return False, str(exc)[:200]
+
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
         api_key = self._api_key(lane)
         if not api_key:

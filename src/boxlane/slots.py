@@ -17,8 +17,10 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import stat
+import threading
 import time
 from typing import Any, Iterator
 
@@ -26,6 +28,178 @@ from boxlane.paths import ensure_dirs, lock_dir
 from boxlane.security import redact, safe_key
 
 EXCLUSIVE_TAG = "[exclusive-browser]"
+_DISPATCH_CTX = threading.local()
+
+_ORIGIN_LABELS: dict[str, str] = {
+    "claude": "Claude Code",
+    "codex": "Codex CLI",
+    "antigravity": "Antigravity",
+    "t3": "T3 Code",
+    "opencode": "OpenCode",
+    "cursor": "Cursor",
+    "playground": "Playground",
+    "cli": "Local CLI",
+}
+
+
+def set_dispatch_context(
+    *,
+    source: str | None = None,
+    skipped: list[dict[str, Any]] | None = None,
+    origin: str | None = None,
+) -> None:
+    """Attach per-thread dispatch metadata so slot locks capture caller origin and failover hops."""
+    compact_skips: list[dict[str, str]] = []
+    for item in (skipped or [])[:8]:
+        if not isinstance(item, dict):
+            continue
+        reason = str(item.get("reason") or "")
+        if reason.startswith("pinned to "):
+            continue
+        compact_skips.append({
+            "lane_id": str(item.get("lane_id") or ""),
+            "reason": redact(reason, max_len=160),
+        })
+    _DISPATCH_CTX.data = {
+        "source": str(source or ""),
+        "origin": str(origin or ""),
+        "skipped": compact_skips,
+    }
+
+
+def clear_dispatch_context() -> None:
+    _DISPATCH_CTX.data = None
+
+
+def parse_cwd_origin(cwd: str | None) -> tuple[str, str]:
+    """Extract clean (project, worktree) labels from a working directory path."""
+    raw = str(cwd or "").strip().rstrip("/")
+    if not raw:
+        return "", ""
+    norm = raw.replace("\\", "/")
+    m_wt = re.search(r"/\.t3/worktrees/([^/]+)/([^/]+)", norm)
+    if m_wt:
+        return m_wt.group(1), m_wt.group(2)
+    m_git_wt = re.search(r"/([^/]+)/\.worktrees/([^/]+)", norm)
+    if m_git_wt:
+        return m_git_wt.group(1), m_git_wt.group(2)
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return "", ""
+    return parts[-1], ""
+
+
+def summarize_command(cmd: str | None) -> str:
+    """Return a concise, human-scannable summary of a shell command."""
+    text = str(cmd or "").strip()
+    if not text:
+        return "running task"
+    if text.startswith(EXCLUSIVE_TAG):
+        text = text[len(EXCLUSIVE_TAG) :].strip()
+    m = re.match(r"^(?:sh|bash)\s+-(?:l?c)\s+(['\"])(.*)\1$", text, re.DOTALL)
+    if m:
+        text = m.group(2).strip()
+    elif re.match(r"^(?:sh|bash)\s+-(?:l?c)\s+['\"]", text):
+        text = re.sub(r"^(?:sh|bash)\s+-(?:l?c)\s+['\"]", "", text).rstrip("'\"").strip()
+    # Drop trivial diagnostic prefixes like `node --version;` or `cd foo &&`
+    segs = [s.strip() for s in re.split(r"\s*(?:;|&&)\s*", text) if s.strip()]
+    useful = [
+        s
+        for s in segs
+        if not re.match(r"^(?:node|python3?|npm|pnpm|uv)\s+--?version$|^cd\s+\S+$|^export\s+\S+$|^set\s+-[a-z]+$", s, re.I)
+    ]
+    summary = " && ".join(useful[:2]) if useful else text
+    summary = re.sub(r"\s*(?:2>&1|>/dev/null|1>/dev/null)", "", summary)
+    summary = re.sub(r"\s+", " ", summary).strip()
+    return summary[:120] + ("…" if len(summary) > 120 else "")
+
+
+def _classify_origin_token(text: str) -> str | None:
+    low = text.lower()
+    if "claude" in low:
+        return "claude"
+    if "codex" in low:
+        return "codex"
+    if "antigravity" in low or "gemini" in low:
+        return "antigravity"
+    if "opencode" in low:
+        return "opencode"
+    if "cursor" in low:
+        return "cursor"
+    if "t3-code" in low or "/.t3/" in low or "t3code" in low:
+        return "t3"
+    if "ui-playground" in low or "playground" in low:
+        return "playground"
+    return None
+
+
+def detect_process_origin(pid: int | None, cwd: str | None = "", source: str | None = "") -> tuple[str, str]:
+    """Identify the originating agent/tool (origin_id, origin_label) cleanly and fast."""
+    src_hit = _classify_origin_token(str(source or ""))
+    if src_hit:
+        return src_hit, _ORIGIN_LABELS[src_hit]
+
+    # Walk /proc/<pid> ancestors on Linux (<0.2ms, safely skipped if unavailable)
+    cur = pid if isinstance(pid, int) and pid > 1 else None
+    seen: set[int] = set()
+    for _ in range(8):
+        if not cur or cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        try:
+            with open(f"/proc/{cur}/cmdline", "rb") as f:
+                cmdline = f.read(1024).replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            hit = _classify_origin_token(cmdline)
+            if hit:
+                return hit, _ORIGIN_LABELS[hit]
+            with open(f"/proc/{cur}/stat", "r", encoding="ascii", errors="replace") as f:
+                stat_txt = f.read(512)
+            rparen = stat_txt.rfind(")")
+            if rparen < 0:
+                break
+            fields = stat_txt[rparen + 2 :].split()
+            if len(fields) < 2:
+                break
+            cur = int(fields[1])
+        except (OSError, ValueError):
+            break
+
+    # Fall back to worktree/path hints (e.g. T3 worktree branch names like feat-codex-..., feat-opus-...)
+    cwd_s = str(cwd or "")
+    low_cwd = cwd_s.lower()
+    if "/.t3/worktrees/" in low_cwd:
+        if "codex" in low_cwd:
+            return "codex", _ORIGIN_LABELS["codex"]
+        if "opus" in low_cwd or "sonnet" in low_cwd or "claude" in low_cwd:
+            return "claude", _ORIGIN_LABELS["claude"]
+        if "gemini" in low_cwd or "antigravity" in low_cwd:
+            return "antigravity", _ORIGIN_LABELS["antigravity"]
+        return "t3", _ORIGIN_LABELS["t3"]
+
+    return "cli", _ORIGIN_LABELS["cli"]
+
+
+def enrich_job_meta(entry: dict[str, Any]) -> dict[str, Any]:
+    """Attach clean project, worktree, origin, and summary fields to an active job dict."""
+    cwd = str(entry.get("cwd") or "")
+    cmd = str(entry.get("cmd") or "")
+    source = str(entry.get("source") or "")
+    project, worktree = parse_cwd_origin(cwd)
+    if not entry.get("project") and project:
+        entry["project"] = project
+    if not entry.get("worktree") and worktree:
+        entry["worktree"] = worktree
+    if not entry.get("origin_id"):
+        oid, olabel = detect_process_origin(entry.get("pid"), cwd=cwd, source=entry.get("origin") or source)
+        entry["origin_id"] = oid
+        entry["origin_label"] = olabel
+    else:
+        entry.setdefault("origin_label", _ORIGIN_LABELS.get(str(entry["origin_id"]), str(entry["origin_id"])))
+    if not entry.get("summary"):
+        entry["summary"] = summarize_command(cmd)
+    if not isinstance(entry.get("skipped"), list):
+        entry["skipped"] = []
+    return entry
 
 
 def read_proc_flocks(path: str = "/proc/locks") -> dict[str, set[int]] | None:
@@ -214,7 +388,8 @@ def _write_meta(
     cmd: str,
     exclusive: bool = False,
 ) -> None:
-    meta = {
+    ctx = getattr(_DISPATCH_CTX, "data", None) or {}
+    meta: dict[str, Any] = {
         "lane_id": lane_id,
         "provider": provider,
         "instance": instance,
@@ -226,6 +401,12 @@ def _write_meta(
         "cwd": cwd,
         "cmd": (f"{EXCLUSIVE_TAG} " if exclusive else "") + redact(cmd, max_len=280),
     }
+    if ctx.get("source"):
+        meta["source"] = str(ctx["source"])
+    if ctx.get("origin"):
+        meta["origin"] = str(ctx["origin"])
+    if ctx.get("skipped"):
+        meta["skipped"] = ctx["skipped"]
     payload = (json.dumps(meta) + "\n").encode("utf-8")
     os.ftruncate(fd, 0)
     os.lseek(fd, 0, os.SEEK_SET)
@@ -345,7 +526,7 @@ def inspect_instance_slots(
             entry["lock_path"] = p
             if pids and not entry.get("pid"):
                 entry["pid"] = next(iter(pids))
-            active_jobs.append(entry)
+            active_jobs.append(enrich_job_meta(entry))
 
     for i in range(1, max(1, job_slots) + 1):
         p = slot_lock_path(lane_id, instance, "job", i)
@@ -365,7 +546,7 @@ def inspect_instance_slots(
             entry["lock_path"] = p
             if pids and not entry.get("pid"):
                 entry["pid"] = next(iter(pids))
-            active_jobs.append(entry)
+            active_jobs.append(enrich_job_meta(entry))
 
     return {
         "instance": instance,

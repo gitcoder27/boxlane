@@ -16,6 +16,7 @@ import shutil
 import sys
 from typing import Any
 
+from boxlane import config
 from boxlane.paths import home_dir
 
 ALREADY_ROUTED_RE = re.compile(
@@ -256,11 +257,81 @@ def _format_wrapped(prefix: str, runner_cmd: str, body: str, sink: str) -> str:
     return f"{prefix}{runner_cmd} -- bash -c {shlex.quote(body)}{sink}"
 
 
-def rewrite_command(cmd: str) -> tuple[str, str] | None:
-    """Return (mode, rewritten_cmd) where mode is 'offload', 'browser-slot', or 'test-slot'."""
-    if ALREADY_ROUTED_RE.search(cmd) or SKIP_SAFETY_RE.search(cmd) or HEREDOC_RE.search(cmd):
-        return None
-    stripped = cmd.strip()
+def _custom_rule_lists() -> tuple[list[str], list[str]]:
+    try:
+        settings = config.load_config().get("settings") or {}
+    except Exception:
+        return [], []
+    offload = [str(p).strip() for p in (settings.get("custom_offload_patterns") or []) if str(p).strip()]
+    local = [str(p).strip() for p in (settings.get("custom_local_patterns") or []) if str(p).strip()]
+    return offload, local
+
+
+def _matches_any_pattern(text: str, patterns: list[str]) -> str | None:
+    for pat in patterns:
+        try:
+            if re.search(pat, text, re.IGNORECASE):
+                return pat
+        except re.error:
+            if pat.lower() in text.lower():
+                return pat
+    return None
+
+
+def explain_rewrite(cmd: str) -> dict[str, Any]:
+    """Analyze a shell command and return decision, rewritten command, and step-by-step rule trace."""
+    stripped = (cmd or "").strip()
+    steps: list[str] = []
+    if not stripped:
+        return {
+            "action": "passthrough",
+            "mode": None,
+            "rewritten": stripped,
+            "matched_rule": "empty",
+            "reason": "Empty command",
+            "steps": ["No command provided"],
+            "trailing_sink": "",
+            "is_browser": False,
+            "uses_docker": False,
+        }
+
+    if ALREADY_ROUTED_RE.search(stripped):
+        return {
+            "action": "passthrough",
+            "mode": None,
+            "rewritten": stripped,
+            "matched_rule": "already_routed",
+            "reason": "Command already invokes Boxlane or an offload wrapper",
+            "steps": ["Detected existing offload wrapper; passing through untouched"],
+            "trailing_sink": "",
+            "is_browser": False,
+            "uses_docker": False,
+        }
+    if SKIP_SAFETY_RE.search(stripped):
+        return {
+            "action": "passthrough",
+            "mode": None,
+            "rewritten": stripped,
+            "matched_rule": "safety_skip",
+            "reason": "System or destructive command always stays untouched",
+            "steps": ["Matched safety guard (sudo, git push, systemctl, dev CLI); untouched"],
+            "trailing_sink": "",
+            "is_browser": False,
+            "uses_docker": False,
+        }
+    if HEREDOC_RE.search(stripped):
+        return {
+            "action": "passthrough",
+            "mode": None,
+            "rewritten": stripped,
+            "matched_rule": "heredoc",
+            "reason": "Heredoc scripts stay local without rewriting",
+            "steps": ["Detected shell heredoc; untouched"],
+            "trailing_sink": "",
+            "is_browser": False,
+            "uses_docker": False,
+        }
+
     prefix = ""
     cd_target = None
     body = stripped
@@ -269,22 +340,132 @@ def rewrite_command(cmd: str) -> tuple[str, str] | None:
         prefix = m.group(1)
         cd_target = m.group(2)
         body = m.group(3).strip()
+        steps.append(f"Preserved leading directory change: cd {cd_target}")
 
     core, sink = _split_trailing_sink(body)
+    if sink:
+        steps.append(f"Preserved trailing log sink outside remote wrap: {sink.strip()}")
+
+    custom_offload, custom_local = _custom_rule_lists()
     bl = boxlane_bin()
+    uses_docker = bool(re.search(r"\bdocker(?:\s+compose|-compose)?\b", core, re.IGNORECASE))
+
+    local_pat = _matches_any_pattern(core, custom_local)
+    if local_pat:
+        steps.append(f"Matched custom always-local rule: {local_pat}")
+        return {
+            "action": "passthrough",
+            "mode": None,
+            "rewritten": stripped,
+            "matched_rule": f"custom_local:{local_pat}",
+            "reason": f"Kept local by custom rule ({local_pat})",
+            "steps": steps,
+            "trailing_sink": sink.strip(),
+            "is_browser": False,
+            "uses_docker": uses_docker,
+        }
 
     segs, matched_browser, matched_test = _analyze_segments(core)
+    offload_pat = _matches_any_pattern(core, custom_offload)
+    if offload_pat and not matched_browser and not matched_test:
+        steps.append(f"Matched custom always-offload rule: {offload_pat}")
+        flags = " --docker" if uses_docker else ""
+        rewritten = _format_wrapped(prefix, f"{bl} run{flags}", core, sink)
+        return {
+            "action": "rewrite",
+            "mode": "offload",
+            "rewritten": rewritten,
+            "matched_rule": f"custom_offload:{offload_pat}",
+            "reason": f"Auto-offloaded via custom rule ({offload_pat})",
+            "steps": steps,
+            "trailing_sink": sink.strip(),
+            "is_browser": False,
+            "uses_docker": uses_docker,
+        }
+
     if matched_browser:
-        if _can_offload_browser(core, cd_target, segs, cmd):
-            return "offload", _format_wrapped(prefix, f"{bl} run --browser", core, sink)
-        return "browser-slot", _format_wrapped(prefix, f"{bl} slot browser", core, sink)
+        steps.append("Classified as browser / Playwright workload")
+        if _can_offload_browser(core, cd_target, segs, stripped):
+            steps.append("No localhost, DB, or host-path dependency detected; eligible for remote offload")
+            rewritten = _format_wrapped(prefix, f"{bl} run --browser", core, sink)
+            return {
+                "action": "rewrite",
+                "mode": "offload",
+                "rewritten": rewritten,
+                "matched_rule": "browser_offload",
+                "reason": "Self-contained Playwright/browser suite routed to remote fleet",
+                "steps": steps,
+                "trailing_sink": sink.strip(),
+                "is_browser": True,
+                "uses_docker": uses_docker,
+            }
+        steps.append("Requires local host access or explicit no-offload; bounded to local browser slot")
+        rewritten = _format_wrapped(prefix, f"{bl} slot browser", core, sink)
+        return {
+            "action": "rewrite",
+            "mode": "browser-slot",
+            "rewritten": rewritten,
+            "matched_rule": "browser_local_slot",
+            "reason": "Bounded to local browser concurrency slot to protect host resources",
+            "steps": steps,
+            "trailing_sink": sink.strip(),
+            "is_browser": True,
+            "uses_docker": uses_docker,
+        }
 
     if matched_test:
-        if _can_offload_test(core, cd_target, segs, cmd):
-            return "offload", _format_wrapped(prefix, f"{bl} run", core, sink)
-        return "test-slot", _format_wrapped(prefix, f"{bl} slot test", core, sink)
+        steps.append("Classified as test, build, or typecheck workload")
+        if _can_offload_test(core, cd_target, segs, stripped):
+            steps.append("Full suite or heavy build with no localhost/DB dependency; eligible for remote offload")
+            rewritten = _format_wrapped(prefix, f"{bl} run", core, sink)
+            return {
+                "action": "rewrite",
+                "mode": "offload",
+                "rewritten": rewritten,
+                "matched_rule": "heavy_test_build_offload",
+                "reason": "Heavy test or build suite routed automatically across Boxlane fleet",
+                "steps": steps,
+                "trailing_sink": sink.strip(),
+                "is_browser": False,
+                "uses_docker": uses_docker,
+            }
+        if len(segs) == 1 and TARGETED_TEST_RE.search(segs[0]):
+            steps.append("Single targeted test file or filter detected; kept fast in local test slot")
+        else:
+            steps.append("Localhost, DB, snapshot update, or no-offload detected; bounded to local test slot")
+        rewritten = _format_wrapped(prefix, f"{bl} slot test", core, sink)
+        return {
+            "action": "rewrite",
+            "mode": "test-slot",
+            "rewritten": rewritten,
+            "matched_rule": "test_local_slot",
+            "reason": "Fast targeted check or local-dependency command gated inside local test slot",
+            "steps": steps,
+            "trailing_sink": sink.strip(),
+            "is_browser": False,
+            "uses_docker": uses_docker,
+        }
 
-    return None
+    steps.append("Ordinary shell command (not a heavy build, test, or browser runner)")
+    return {
+        "action": "passthrough",
+        "mode": None,
+        "rewritten": stripped,
+        "matched_rule": "passthrough",
+        "reason": "Runs directly on local host without interception",
+        "steps": steps,
+        "trailing_sink": sink.strip(),
+        "is_browser": False,
+        "uses_docker": uses_docker,
+    }
+
+
+def rewrite_command(cmd: str) -> tuple[str, str] | None:
+    """Return (mode, rewritten_cmd) where mode is 'offload', 'browser-slot', or 'test-slot'."""
+    info = explain_rewrite(cmd)
+    if info["action"] != "rewrite" or not info["mode"]:
+        return None
+    return str(info["mode"]), str(info["rewritten"])
 
 
 def _reason_for(mode: str) -> str:
@@ -296,6 +477,14 @@ def _reason_for(mode: str) -> str:
 def handle_payload(data: dict[str, Any], harness: str = "auto") -> dict[str, Any] | None:
     if harness == "auto":
         harness = "antigravity" if "toolCall" in data else "claude"
+
+    # Respect global pause switch in routing.json settings
+    try:
+        hooks_enabled = bool(config.load_config().get("settings", {}).get("auto_offload_hooks", True))
+    except Exception:
+        hooks_enabled = True
+    if not hooks_enabled:
+        return {"decision": "allow"} if harness == "antigravity" else None
 
     if harness == "antigravity":
         tc = data.get("toolCall")
@@ -449,6 +638,80 @@ def uninstall_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tu
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cfg_path)
     return True, f"Removed Boxlane hook from {target['name']}"
+
+
+def preview_hook_diff(harness_id: str, base_home: pathlib.Path | None = None) -> dict[str, Any] | None:
+    """Preview the exact JSON configuration Boxlane will write for a harness before installing."""
+    target = next((t for t in _harness_targets(base_home) if t["id"] == harness_id), None)
+    if target is None:
+        return None
+    cfg_path: pathlib.Path = target["config_path"]
+    cmd = f"{boxlane_gate_bin()} --harness {target['schema']}"
+    before: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                before = loaded
+        except Exception:
+            before = {}
+    after = json.loads(json.dumps(before))
+    if target["schema"] == "antigravity":
+        entry = {"matcher": "run_command", "command": cmd}
+        pre = after.setdefault("hooks", {}).setdefault("preToolUse", [])
+        if not any("boxlane" in json.dumps(e) for e in pre):
+            pre.append(entry)
+    else:
+        entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}
+        pre = after.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        if not any("boxlane" in json.dumps(e) for e in pre):
+            pre.append(entry)
+    return {
+        "id": target["id"],
+        "name": target["name"],
+        "config_path": str(cfg_path),
+        "installed": _hook_installed_in_file(cfg_path),
+        "entry": entry,
+        "before_json": json.dumps(before, indent=2),
+        "after_json": json.dumps(after, indent=2),
+    }
+
+
+def ecosystem_guides() -> list[dict[str, str]]:
+    """Manual integration snippets for additional AI coding editors and shells."""
+    bl = boxlane_bin()
+    return [
+        {
+            "id": "cursor",
+            "name": "Cursor",
+            "summary": "Add a project rule in .cursor/rules/boxlane.mdc so agent terminal commands use Boxlane.",
+            "snippet": f"For full test suites, builds, and Playwright E2E runs, wrap shell commands with `{bl} run -- <cmd>` (add `--browser` for Playwright and `--docker` for Docker).",
+        },
+        {
+            "id": "windsurf",
+            "name": "Windsurf",
+            "summary": "Add a workspace rule in .windsurfrules to route heavy builds and E2E suites off local CPU.",
+            "snippet": f"Offload full builds/tests via `{bl} run -- <cmd>` and Playwright suites via `{bl} run --browser -- <cmd>`.",
+        },
+        {
+            "id": "gemini-cli",
+            "name": "Gemini CLI",
+            "summary": "Include Boxlane routing guidance in GEMINI.md or wrap shell calls directly.",
+            "snippet": f"Run full suites via `{bl} run -- <cmd>`; keep single-file checks local.",
+        },
+        {
+            "id": "cline",
+            "name": "Cline / Roo Code",
+            "summary": "Add a custom instruction so autonomous test loops never saturate your laptop.",
+            "snippet": f"Use `{bl} run -- pytest -q` or `{bl} run --browser -- npx playwright test` for full verification runs.",
+        },
+        {
+            "id": "shell",
+            "name": "Any Shell / CI",
+            "summary": "Drop-in shell aliases for manual terminal use or CI job offloading.",
+            "snippet": f"alias br='{bl} run --'\nalias brb='{bl} run --browser --'\nalias brd='{bl} run --docker --'",
+        },
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:

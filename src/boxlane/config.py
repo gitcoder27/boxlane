@@ -14,6 +14,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "settings": {
         "auto_offload_hooks": True,
         "default_timeout_sec": 600,
+        "custom_offload_patterns": [],
+        "custom_local_patterns": [],
     },
     "lanes": [
         {
@@ -167,3 +169,48 @@ def get_lane(lane_id: str) -> dict[str, Any] | None:
         if lane["id"] == lane_id:
             return lane
     return None
+
+
+def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    cfg = load_config()
+    settings = dict(cfg.get("settings") or DEFAULT_CONFIG["settings"])
+    for k, v in patch.items():
+        if k == "auto_offload_hooks":
+            settings[k] = bool(v)
+        elif k == "default_timeout_sec":
+            settings[k] = max(30, min(7200, int(v)))
+        elif k in ("custom_offload_patterns", "custom_local_patterns"):
+            if isinstance(v, list):
+                settings[k] = [str(x).strip() for x in v if str(x).strip()]
+            elif isinstance(v, str):
+                settings[k] = [x.strip() for x in v.splitlines() if x.strip()]
+        else:
+            settings[k] = v
+    cfg["settings"] = settings
+    save_config(cfg)
+    return settings
+
+
+def next_lane_id(base: str) -> str:
+    existing = {l["id"] for l in load_config()["lanes"]}
+    clean = safe_key(base or "lane")
+    if clean not in existing:
+        return clean
+    idx = 2
+    while f"{clean}-{idx}" in existing:
+        idx += 1
+    return f"{clean}-{idx}"
+
+
+def sanitized_export() -> dict[str, Any]:
+    """Return a shareable copy of routing.json with any host/credential secrets stripped."""
+    cfg = load_config()
+    secret_keys = {"api_key", "token", "token_id", "token_secret", "github_token", "password", "secret"}
+    clean_lanes = []
+    for lane in cfg["lanes"]:
+        clean_lanes.append({k: v for k, v in lane.items() if k.lower() not in secret_keys})
+    return {
+        "version": cfg.get("version", 1),
+        "settings": dict(cfg.get("settings") or {}),
+        "lanes": clean_lanes,
+    }

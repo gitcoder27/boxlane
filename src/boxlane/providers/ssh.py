@@ -110,7 +110,8 @@ class SSHProvider(ProviderDriver):
         if not ok:
             return False, reason, None
         inst = self.instances(lane)[0]
-        h_ok, h_reason = health.check(f"ssh:{lane['id']}")
+        kind = self.meta.kind
+        h_ok, h_reason = health.check(f"{kind}:{lane['id']}")
         if not h_ok:
             return False, h_reason, None
         info = slots.inspect_instance_slots(
@@ -132,11 +133,12 @@ class SSHProvider(ProviderDriver):
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
         t0 = time.monotonic()
+        kind = self.meta.kind
         creds = self._creds(lane)
         inst = instance or self.instances(lane)[0]
         lease = slots.try_acquire_slot(
             lane_id=lane["id"],
-            provider="ssh",
+            provider=kind,
             instance=inst,
             is_browser=req.is_browser,
             job_slots=int(lane.get("job_slots", 2)),
@@ -149,7 +151,7 @@ class SSHProvider(ProviderDriver):
             return RunResult(
                 rc=EXIT_SLOT_BUSY,
                 lane_id=lane["id"],
-                provider="ssh",
+                provider=kind,
                 instance=inst,
                 duration_sec=round(time.monotonic() - t0, 2),
                 slot_busy=True,
@@ -182,11 +184,11 @@ class SSHProvider(ProviderDriver):
                     )
                     if sp.returncode != 0:
                         msg = (sp.stderr or sp.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
-                        health.record(f"ssh:{lane['id']}", False, f"sync failed: {msg}")
+                        health.record(f"{kind}:{lane['id']}", False, f"sync failed: {msg}")
                         return RunResult(
                             rc=EXIT_INFRA_UNAVAILABLE,
                             lane_id=lane["id"],
-                            provider="ssh",
+                            provider=kind,
                             instance=inst,
                             duration_sec=round(time.monotonic() - t0, 2),
                             infra_error=True,
@@ -231,22 +233,22 @@ class SSHProvider(ProviderDriver):
                         sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
 
                 if ep.returncode == 255:
-                    health.record(f"ssh:{lane['id']}", False, "SSH transport error (exit 255)")
+                    health.record(f"{kind}:{lane['id']}", False, "SSH transport error (exit 255)")
                     return RunResult(
                         rc=EXIT_INFRA_UNAVAILABLE,
                         lane_id=lane["id"],
-                        provider="ssh",
+                        provider=kind,
                         instance=inst,
                         duration_sec=round(time.monotonic() - t0, 2),
                         infra_error=True,
                         reason="SSH transport error",
                     )
 
-                health.record(f"ssh:{lane['id']}", True)
+                health.record(f"{kind}:{lane['id']}", True)
                 return RunResult(
                     rc=int(ep.returncode),
                     lane_id=lane["id"],
-                    provider="ssh",
+                    provider=kind,
                     instance=inst,
                     duration_sec=round(time.monotonic() - t0, 2),
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
@@ -256,17 +258,17 @@ class SSHProvider(ProviderDriver):
             return RunResult(
                 rc=124,
                 lane_id=lane["id"],
-                provider="ssh",
+                provider=kind,
                 instance=inst,
                 duration_sec=round(time.monotonic() - t0, 2),
                 reason="command timed out",
             )
         except Exception as exc:
-            health.record(f"ssh:{lane['id']}", False, str(exc))
+            health.record(f"{kind}:{lane['id']}", False, str(exc))
             return RunResult(
                 rc=EXIT_INFRA_UNAVAILABLE,
                 lane_id=lane["id"],
-                provider="ssh",
+                provider=kind,
                 instance=inst,
                 duration_sec=round(time.monotonic() - t0, 2),
                 infra_error=True,
@@ -278,6 +280,7 @@ class SSHProvider(ProviderDriver):
         ok, reason = self.is_configured(lane)
         if not ok:
             return False, reason
+        kind = self.meta.kind
         ssh_args, target = _ssh_base_args(lane, self._creds(lane))
         try:
             p = subprocess.run(
@@ -288,7 +291,7 @@ class SSHProvider(ProviderDriver):
                 check=False,
             )
             if p.returncode == 0 and p.stdout.strip().startswith("ok"):
-                health.record(f"ssh:{lane['id']}", True)
+                health.record(f"{kind}:{lane['id']}", True)
                 return True, f"Connected: {p.stdout.strip()}"
             return False, (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:200]
         except Exception as exc:

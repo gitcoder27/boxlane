@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -94,19 +95,15 @@ class InstaBoxProvider(ProviderDriver):
         return True, "CLI installed"
 
     _info_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None, str]] = {}
+    _refreshing: set[tuple[str, str]] = set()
+    _cache_lock = threading.Lock()
 
-    def _get_info(self, lane: dict[str, Any], *, max_age_sec: float = 30.0) -> tuple[dict[str, Any] | None, str]:
+    def _fetch_info_sync(self, lane: dict[str, Any], cache_key: tuple[str, str]) -> tuple[dict[str, Any] | None, str]:
         ib = _instabox_bin()
         if not ib:
             return None, "instabox CLI missing"
-        box = self.instances(lane)[0]
-        cfg_dir = str(lane.get("config_dir") or "")
-        cache_key = (box, cfg_dir)
+        box = cache_key[0]
         now = time.monotonic()
-        if max_age_sec > 0 and cache_key in self._info_cache:
-            ts, cached_info, cached_err = self._info_cache[cache_key]
-            if (now - ts) < max_age_sec:
-                return cached_info, cached_err
         try:
             p = subprocess.run(
                 [ib, "get", box, "--json"],
@@ -118,15 +115,62 @@ class InstaBoxProvider(ProviderDriver):
             )
             if p.returncode != 0:
                 err = (p.stderr or p.stdout or f"exit {p.returncode}").strip()[:180]
-                self._info_cache[cache_key] = (now, None, err)
+                with self._cache_lock:
+                    self._info_cache[cache_key] = (now, None, err)
                 return None, err
             info = json.loads(p.stdout)
-            self._info_cache[cache_key] = (now, info, "")
+            with self._cache_lock:
+                self._info_cache[cache_key] = (now, info, "")
             return info, ""
         except Exception as exc:
             err = str(exc)
-            self._info_cache[cache_key] = (now, None, err)
+            with self._cache_lock:
+                self._info_cache[cache_key] = (now, None, err)
             return None, err
+
+    def _trigger_bg_refresh(self, lane: dict[str, Any], cache_key: tuple[str, str]) -> None:
+        with self._cache_lock:
+            if cache_key in self._refreshing:
+                return
+            self._refreshing.add(cache_key)
+        lane_copy = dict(lane)
+
+        def _worker() -> None:
+            try:
+                self._fetch_info_sync(lane_copy, cache_key)
+            finally:
+                with self._cache_lock:
+                    self._refreshing.discard(cache_key)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _get_info(
+        self,
+        lane: dict[str, Any],
+        *,
+        max_age_sec: float = 30.0,
+        non_blocking: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
+        ib = _instabox_bin()
+        if not ib:
+            return None, "instabox CLI missing"
+        box = self.instances(lane)[0]
+        cfg_dir = str(lane.get("config_dir") or "")
+        cache_key = (box, cfg_dir)
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._info_cache.get(cache_key)
+        if cached is not None:
+            ts, cached_info, cached_err = cached
+            if max_age_sec > 0 and (now - ts) < max_age_sec:
+                return cached_info, cached_err
+            if non_blocking:
+                self._trigger_bg_refresh(lane, cache_key)
+                return cached_info, cached_err
+        if non_blocking:
+            self._trigger_bg_refresh(lane, cache_key)
+            return {"status": "probing"}, ""
+        return self._fetch_info_sync(lane, cache_key)
 
     def check_ready(
         self,
@@ -135,6 +179,7 @@ class InstaBoxProvider(ProviderDriver):
         is_browser: bool = False,
         uses_docker: bool = False,
         cwd: str = "",
+        non_blocking: bool = False,
     ) -> tuple[bool, str, str | None]:
         ok, reason = self.is_configured(lane)
         if not ok:
@@ -161,7 +206,7 @@ class InstaBoxProvider(ProviderDriver):
                 return False, "same-repo busy", None
 
         # Check live cooldown / runway if CLI responds
-        box_info, err = self._get_info(lane)
+        box_info, err = self._get_info(lane, non_blocking=non_blocking)
         if box_info is None:
             return False, f"unreachable: {err}", None
         cooldown_until = box_info.get("cooldown_until") or box_info.get("cooldownUntil")
@@ -264,19 +309,17 @@ class InstaBoxProvider(ProviderDriver):
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
-                    pack_lines = [f"cd {shlex.quote(remote_dir)}", "_p=$(mktemp -d)"]
-                    for idx, (rrel, _) in enumerate(specs):
-                        pack_lines.append(f"if [ -e {shlex.quote(rrel)} ]; then cp -a {shlex.quote(rrel)} \"$_p/pull_{idx}\"; fi")
-                    pack_lines.append("tar -czf - -C \"$_p\" . && rm -rf \"$_p\"")
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
                     pp = subprocess.run(
-                        [ib, "exec", box, "--timeout", "120", "--", "bash", "-c", " && ".join(pack_lines)],
+                        [ib, "exec", box, "--stream", "--timeout", "120", "--", "bash", "-c", pack_cmd],
                         env=env,
                         capture_output=True,
+                        text=True,
                         timeout=140,
                         check=False,
                     )
                     if pp.returncode == 0 and pp.stdout:
-                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                        sync.unpack_pull_base64(pp.stdout, req.workdir, specs)
 
                 health.record(f"instabox:{lane['id']}:{box}", True)
                 return RunResult(

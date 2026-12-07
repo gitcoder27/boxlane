@@ -250,6 +250,30 @@ class CodespacesProvider(ProviderDriver):
             return True, f"Deleted idle Codespace(s) for {repo} ($0 compute & $0 storage)"
         return False, (p.stderr or f"exit {p.returncode}").strip()[:200]
 
+    def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
+        gh = _gh_bin()
+        if not gh:
+            return False, "gh CLI missing"
+        repo = str(lane.get("repo") or "").strip()
+        if not repo:
+            return False, "devcontainer repo not configured"
+        env = self._env(lane)
+        p = subprocess.run([gh, "cs", "list", "--repo", repo, "--json", "name,state"], env=env, capture_output=True, text=True, timeout=20, check=False)
+        if p.returncode != 0:
+            return False, (p.stderr or f"exit {p.returncode}").strip()[:200]
+        try:
+            items = json.loads(p.stdout or "[]")
+        except Exception:
+            items = []
+        avail = next((it["name"] for it in items if it.get("state") == "Available"), None)
+        if not avail:
+            return True, f"No running Codespace for {repo} to prune (already idle)"
+        cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+        ep = subprocess.run([gh, "cs", "ssh", "-c", avail, "--", "bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=60, check=False)
+        if ep.returncode == 0:
+            return True, f"Pruned /srv/offload on Codespace `{avail}`"
+        return False, (ep.stderr or f"exit {ep.returncode}").strip()[:200]
+
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
         ok, reason = self.is_configured(lane)
         if not ok:

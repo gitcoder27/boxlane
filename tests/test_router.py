@@ -69,7 +69,36 @@ def test_dispatch_cascades_on_infra_error_to_local(tmp_path: pathlib.Path, monke
 def test_fleet_snapshot_structure():
     snap = router.fleet_snapshot()
     assert "host" in snap
+    assert "load_status" in snap["host"]
+    assert "version" in snap
+    assert "budgets" in snap
     assert "lanes" in snap and len(snap["lanes"]) >= 1
     assert "scenarios" in snap
     assert set(snap["scenarios"].keys()) == {"job", "browser", "docker", "long", "xlong"}
     assert len(snap["catalog"]) == 10
+
+
+def test_altare_health_key_and_modal_slot_tuning():
+    altare_drv = get_driver("altare")
+    assert altare_drv is not None
+    lane = {"id": "alt-1", "provider": "altare", "host": "node.altare.sh", "user": "root", "enabled": True}
+    health.record("altare:alt-1", False, reason="unreachable", fail_ttl=60.0)
+    ok, reason, _ = altare_drv.check_ready(lane)
+    assert ok is False and "unreachable" in reason
+    health.reset("altare:alt-1")
+
+    modal_drv = get_driver("modal")
+    assert modal_drv is not None
+    assert modal_drv._max_slots({"job_slots": 4, "max_slots_per_profile": 8}) == 4
+
+
+def test_e2b_daytona_codespaces_implement_advertised_ops():
+    # Every driver advertising supports_pause / supports_prune must override base methods
+    from boxlane.providers.base import ProviderDriver
+    for kind in ("e2b", "daytona", "codespaces"):
+        drv = get_driver(kind)
+        assert drv is not None
+        if drv.meta.supports_pause:
+            assert type(drv).pause is not ProviderDriver.pause
+        if drv.meta.supports_prune:
+            assert type(drv).prune is not ProviderDriver.prune

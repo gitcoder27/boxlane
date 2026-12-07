@@ -166,6 +166,32 @@ def test_config_crud_and_ledger_summary():
     assert summary["spillovers"] == 1
     assert "secret999" not in summary["events"][0]["cmd"]
 
+    # Pinned runs and legacy `pinned to ...` skip entries must NOT count as spillovers
+    ledger.record_event(
+        lane_id="local", provider="local", instance="host",
+        cmd="echo boxlane-playwright-verified", cwd="/work/demo", rc=0,
+        started_epoch=200.0, ended_epoch=200.2,
+        skipped=[{"lane_id": "ssh-1", "reason": "pinned to local"}],
+        pinned=True,
+    )
+    summary2 = ledger.summarize_history(range_sec=9999999999.0)
+    assert summary2["total"] == 2
+    assert summary2["spillovers"] == 1  # pinned run excluded from failover spillover count
+    assert summary2["events"][0]["pinned"] is True
+    assert summary2["events"][0]["skipped"] == []
+    # echo containing "playwright" must NOT be misclassified as browser workload
+    assert summary2["events"][0]["workload"] == "job"
+    assert ledger.classify_workload("npx playwright test --workers=2") == "browser"
+    assert ledger.classify_workload("docker compose run tests") == "docker"
+    assert "timeline" in summary2 and len(summary2["timeline"]) > 0
+    assert summary2["offload_pct"] == 50.0
+
+
+def test_empty_history_returns_none_success_rate():
+    empty = ledger.summarize_history(range_sec=3600.0)
+    assert empty["total"] == 0
+    assert empty["success_rate"] is None
+
 
 def test_pull_base64_and_legacy_vps_migration(tmp_path: pathlib.Path):
     import base64

@@ -139,7 +139,7 @@ class ModalProvider(ProviderDriver):
         config_fields=[
             ConfigField("app_name", "Modal App Name", "text", "boxlane-offload"),
             ConfigField("local_budget_usd_per_profile", "Monthly cap per profile (USD)", "number", 25.0),
-            ConfigField("max_slots_per_profile", "Max concurrent slots per profile", "number", 8),
+            ConfigField("job_slots", "Max concurrent slots per profile", "number", 8),
             ConfigField("max_timeout_sec", "Max timeout (seconds)", "number", 840),
         ],
         default_lane={
@@ -200,6 +200,12 @@ class ModalProvider(ProviderDriver):
             "reason": "" if any_under else f"all Modal profiles hit ${cap_per:.0f}/mo local cap",
         }
 
+    def _max_slots(self, lane: dict[str, Any]) -> int:
+        val = lane.get("job_slots")
+        if val is None:
+            val = lane.get("max_slots_per_profile", 8)
+        return max(1, int(val))
+
     def check_ready(
         self,
         lane: dict[str, Any],
@@ -216,7 +222,7 @@ class ModalProvider(ProviderDriver):
             return False, h_reason, None
 
         cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
-        max_slots = int(lane.get("max_slots_per_profile", 8))
+        max_slots = self._max_slots(lane)
         for prof in self.instances(lane):
             used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=prof)
             if used >= cap_per:
@@ -240,7 +246,7 @@ class ModalProvider(ProviderDriver):
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
         t0 = time.monotonic()
         prof = instance or self.instances(lane)[0]
-        max_slots = int(lane.get("max_slots_per_profile", 8))
+        max_slots = self._max_slots(lane)
         lease = slots.try_acquire_slot(
             lane_id=lane["id"],
             provider="modal",

@@ -252,7 +252,8 @@ def _cmd_history(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
-    print(f"Last {args.hours}h: {data['total']} runs · {data['success_rate']}% ok · {data['spillovers']} spillovers · avg {data['avg_duration_sec']}s")
+    sr = f"{data['success_rate']}%" if data["success_rate"] is not None else "—"
+    print(f"Last {args.hours}h: {data['total']} runs · {sr} ok · {data['spillovers']} spillovers · avg {data['avg_duration_sec']}s")
     for e in data["events"][:20]:
         ok_mark = "OK " if e.get("ok") else f"E{e.get('rc')}"
         print(f"  [{ok_mark:3s}] {e.get('lane_id',''):14s} {e.get('duration_sec',0):5.1f}s  {e.get('workload','job'):7s}  {e.get('cmd','')[:65]}")
@@ -279,7 +280,17 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     from boxlane.server import serve
     if args.open:
         webbrowser.open(f"http://{args.host}:{args.port}")
-    serve(host=args.host, port=int(args.port))
+    try:
+        serve(
+            host=args.host,
+            port=int(args.port),
+            auth_token=args.auth_token,
+            demo=bool(args.demo),
+            read_only=bool(args.read_only),
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
     return 0
 
 
@@ -379,6 +390,9 @@ def build_parser() -> argparse.ArgumentParser:
     pui.add_argument("--host", default="127.0.0.1")
     pui.add_argument("--port", type=int, default=8795)
     pui.add_argument("--open", action="store_true", help="Open browser automatically")
+    pui.add_argument("--auth-token", default=None, help="Require Bearer/cookie auth token (mandatory for non-loopback binds)")
+    pui.add_argument("--demo", action="store_true", help="Run in safe public interactive sandbox demo mode (no host shell execution)")
+    pui.add_argument("--read-only", action="store_true", help="Disable mutating actions, shell dispatch, and hook edits")
     pui.set_defaults(func=_cmd_ui)
 
     # gate

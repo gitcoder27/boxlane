@@ -52,6 +52,12 @@ dev = ["pytest>=8.0"]
 boxlane = "boxlane.cli:main"
 boxlane-gate = "boxlane.gate:main"
 
+[project.urls]
+Homepage = "https://github.com/boxlane/boxlane"
+Documentation = "https://github.com/boxlane/boxlane#readme"
+Repository = "https://github.com/boxlane/boxlane"
+Issues = "https://github.com/boxlane/boxlane/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

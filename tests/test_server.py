@@ -128,6 +128,80 @@ def test_full_api_lifecycle_and_csrf_guard(api_server: str):
     assert st_hist == 200
     assert hist["total"] >= 1
 
+    # Duplicate create_only lane ID must return 409 Conflict
+    st_dup, err_dup = _req(
+        api_server,
+        "/api/lanes",
+        method="POST",
+        body={"provider": "e2b", "config": {"id": "e2b-prod"}, "create_only": True},
+    )
+    assert st_dup == 409
+
+    # Preflight, custom route simulation, hooks diff, settings, and config export
+    st_pf, pf = _req(api_server, "/api/preflight")
+    assert st_pf == 200 and "providers" in pf and "ssh" in pf
+
+    st_sim, sim = _req(api_server, "/api/route/simulate?browser=1&docker=1&timeout=300")
+    assert st_sim == 200 and sim["selected_lane"] == "local"
+
+    st_diff, diff = _req(api_server, "/api/hooks/diff?harness=claude")
+    assert st_diff == 200 and "PreToolUse" in diff["after_json"]
+
+    st_set, sets = _req(api_server, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
+    assert st_set == 200 and sets["settings"]["auto_offload_hooks"] is False
+
+    st_exp, exp = _req(api_server, "/api/config/export")
+    assert st_exp == 200 and "super_secret" not in json.dumps(exp)
+
+    # Streaming NDJSON Playground execution
+    req_s = urllib.request.Request(
+        api_server + "/api/run/stream",
+        data=json.dumps({"cmd": "echo boxlane-stream-ok", "lane": "local", "no_sync": True}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Boxlane-CSRF": "1"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req_s, timeout=10) as r:
+        lines = [json.loads(ln) for ln in r.read().decode("utf-8").splitlines() if ln.strip()]
+    assert any(ev.get("type") == "chunk" and "boxlane-stream-ok" in ev.get("text", "") for ev in lines)
+    assert any(ev.get("type") == "done" and ev.get("ok") is True for ev in lines)
+
     # Delete lane
     st_del, ddata = _req(api_server, "/api/lanes/e2b-prod", method="DELETE")
     assert st_del == 200 and ddata["deleted"] == "e2b-prod"
+
+
+def test_remote_bind_auth_guard_and_demo_mode():
+    # Binding non-loopback without auth_token or demo must be refused
+    with pytest.raises(ValueError, match="Refusing to bind"):
+        create_server(host="0.0.0.0", port=0, quiet=True)
+
+    # Auth token protects /api/* endpoints
+    srv_auth = create_server(host="127.0.0.1", port=0, quiet=True, auth_token="secret-token-xyz")
+    port = srv_auth.server_address[1]
+    t = threading.Thread(target=srv_auth.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_unauth, _ = _req(base, "/api/fleet")
+        assert st_unauth == 401
+        req_ok = urllib.request.Request(base + "/api/fleet", headers={"Authorization": "Bearer secret-token-xyz"})
+        with urllib.request.urlopen(req_ok, timeout=5) as r:
+            assert r.status == 200
+    finally:
+        srv_auth.shutdown()
+        srv_auth.server_close()
+
+    # Demo sandbox runs cleanly with 6 simulated lanes & zero host shell execution
+    srv_demo = create_server(host="127.0.0.1", port=0, quiet=True, demo=True)
+    port_d = srv_demo.server_address[1]
+    t_d = threading.Thread(target=srv_demo.serve_forever, daemon=True)
+    t_d.start()
+    base_d = f"http://127.0.0.1:{port_d}"
+    try:
+        st_f, fleet_d = _req(base_d, "/api/fleet")
+        assert st_f == 200 and fleet_d["demo"] is True and len(fleet_d["lanes"]) == 6
+        st_r, run_d = _req(base_d, "/api/run", method="POST", body={"cmd": "rm -rf / # never executed"})
+        assert st_r == 200 and "Simulated execution" in run_d["stdout"]
+    finally:
+        srv_demo.shutdown()
+        srv_demo.server_close()

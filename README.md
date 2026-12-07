@@ -19,7 +19,7 @@ Boxlane transparently intercepts heavy commands, syncs only your changed workspa
   - Exponential-backoff circuit breaker (`EXIT 75` infra failover vs `EXIT 76` busy spillover)
   - Hard local spend / vCPU-hr / credit caps + Docker reserve budgets
   - Instant auto-pause / stop / hibernate when slots empty (`$0` idle)
-- **Standalone Visual Control Plane (`boxlane ui`):** Zero-dependency local web dashboard with live SVG routing topology, scenario route simulator, 10-provider Connect Studio, one-click hook installer + rewrite simulator, interactive Run Playground, and dispatch analytics.
+- **Standalone Visual Control Plane (`boxlane ui`):** Zero-dependency web dashboard with Obsidian Dark & Daylight Paper Light themes, live SSE telemetry, orthogonal bus topology with active-job packet animation, Custom route simulator, 10-provider Connect & Edit Studio with pre-save connection testing, Hook JSON diff & decision inspector, live streaming ANSI Playground, SVG dispatch analytics, `⌘K` Command Palette, and a safe public interactive `--demo` sandbox mode.
 - **Zero Mandatory Dependencies:** Core CLI, router, hooks, and Web UI run on pure Python 3.11+ stdlib on **Linux and macOS**.
 
 ---
@@ -38,6 +38,12 @@ boxlane init
 # 3. Launch the Visual Control Plane UI to connect providers & install hooks
 boxlane ui --open
 # Opens http://127.0.0.1:8795
+
+# Or preview the interactive 6-lane public sandbox (zero host shell execution):
+boxlane ui --demo --open
+
+# Or expose remotely with mandatory token authentication:
+boxlane ui --host 0.0.0.0 --port 8795 --auth-token "$BOXLANE_AUTH_TOKEN"
 ```
 
 Or connect your first remote worker directly from the terminal:

@@ -81,3 +81,27 @@ def test_hook_installer_install_and_uninstall(tmp_path: pathlib.Path):
     ok_u, _ = gate.uninstall_hook("claude", base_home=h)
     assert ok_u
     assert gate.detect_harnesses(base_home=h)[0]["installed"] is False
+
+
+def test_global_pause_custom_rules_and_diff_preview(tmp_path: pathlib.Path):
+    from boxlane import config
+
+    # Explain rewrite returns step trace
+    exp = gate.explain_rewrite("pytest -q > /tmp/run.log 2>&1")
+    assert exp["action"] == "rewrite" and exp["mode"] == "offload"
+    assert len(exp["steps"]) >= 2
+
+    # Custom rules honored
+    config.update_settings({"custom_offload_patterns": ["nx run-many"], "custom_local_patterns": ["prisma studio"]})
+    assert gate.rewrite_command("nx run-many --target=test")[0] == "offload"
+    assert gate.rewrite_command("prisma studio") is None
+
+    # Global pause switch disables interception cleanly
+    config.update_settings({"auto_offload_hooks": False})
+    assert gate.handle_payload({"tool_name": "Bash", "tool_input": {"command": "npm run build"}}, harness="claude") is None
+    assert gate.handle_payload({"toolCall": {"name": "run_command", "args": {"CommandLine": "npm test"}}}, harness="antigravity") == {"decision": "allow"}
+    config.update_settings({"auto_offload_hooks": True})
+
+    # Hook diff preview
+    diff = gate.preview_hook_diff("claude", base_home=tmp_path)
+    assert diff is not None and "PreToolUse" in diff["after_json"]
