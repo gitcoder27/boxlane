@@ -458,4 +458,66 @@ def test_demo_sandbox_thread_safety_bounds_and_hook_diff():
     assert len(sb.lanes) == DemoSandbox.MAX_LANES
 
 
+def test_slots_parse_cwd_origin_summarize_command_and_live_ipv6_kill(monkeypatch):
+    import signal
+
+    # parse_cwd_origin handles empty, T3 worktrees, git .worktrees, Windows paths, and normal dirs
+    assert slots.parse_cwd_origin("") == ("", "")
+    assert slots.parse_cwd_origin(None) == ("", "")
+    assert slots.parse_cwd_origin("/") == ("", "")
+    assert slots.parse_cwd_origin("/home/ubuntu/.t3/worktrees/boxlane/marathon-v2-t-box-06") == (
+        "boxlane",
+        "marathon-v2-t-box-06",
+    )
+    assert slots.parse_cwd_origin("/home/ubuntu/Development/myapp/.worktrees/feat-auth/") == (
+        "myapp",
+        "feat-auth",
+    )
+    assert slots.parse_cwd_origin(r"C:\Users\dev\.t3\worktrees\web\wt-1") == ("web", "wt-1")
+    assert slots.parse_cwd_origin("/home/ubuntu/Development/boxlane/") == ("boxlane", "")
+
+    # summarize_command strips wrappers, diagnostic prefixes, redirections, and truncates cleanly
+    assert slots.summarize_command("") == "running task"
+    assert slots.summarize_command(None) == "running task"
+    assert slots.summarize_command(f"{slots.EXCLUSIVE_TAG} npx playwright test") == "npx playwright test"
+    assert (
+        slots.summarize_command("bash -lc 'cd /work/app && node --version; export CI=1 && set -e; pytest -q 2>&1 >/dev/null'")
+        == "pytest -q"
+    )
+    assert (
+        slots.summarize_command('sh -c "uv --version && pytest -q && npm run build && echo done"')
+        == "pytest -q && npm run build"
+    )
+    assert slots.summarize_command("cd /tmp && set -e") == "cd /tmp && set -e"
+    long_cmd = "pytest " + "a" * 150
+    summarized_long = slots.summarize_command(long_cmd)
+    assert len(summarized_long) == 121 and summarized_long.endswith("…")
+
+    # kill_slot_job parses IPv6 instance slot_ids to the exact lock path and verifies PID ownership
+    expected_path = slots.slot_lock_path("ssh-v6", "2001:db8::1", "job", 1)
+    probed_paths: list[str] = []
+    killed: list[tuple[int, int]] = []
+    probe_result: dict[str, object] = {"value": (True, {"pid": 424242}, {424242})}
+
+    def fake_probe(path: str, **_kw):
+        probed_paths.append(path)
+        return probe_result["value"]
+
+    monkeypatch.setattr(slots, "probe_lock", fake_probe)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    ok, msg = slots.kill_slot_job("ssh-v6:2001:db8::1:job:1")
+    assert ok is True and "424242" in msg
+    assert probed_paths == [expected_path]
+    assert killed == [(424242, signal.SIGTERM)]
+
+    # Mismatched kernel holder PID or own PID must never be signalled
+    probe_result["value"] = (True, {"pid": 424242}, {999999})
+    ok_mis, msg_mis = slots.kill_slot_job("ssh-v6:2001:db8::1:job:1")
+    assert ok_mis is False and "mismatch" in msg_mis
+
+    probe_result["value"] = (True, {"pid": os.getpid()}, {os.getpid()})
+    ok_self, msg_self = slots.kill_slot_job("ssh-v6:2001:db8::1:job:1")
+    assert ok_self is False and "PID" in msg_self
+    assert len(killed) == 1
 

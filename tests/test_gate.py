@@ -138,9 +138,11 @@ def test_dual_flag_docker_offload_and_custom_patterns_override_builtin(monkeypat
     assert exp_cd["mode"] == "offload" and exp_cd["uses_docker"] is True
     assert "run --docker -- " in exp_cd["rewritten"]
 
-    # Still honors inline NO_OFFLOAD and env BOXLANE_NO_OFFLOAD=1
+    # Still honors inline NO_OFFLOAD, env BOXLANE_NO_OFFLOAD=1, and custom_local precedence
     exp_inline_no = gate.explain_rewrite("BOXLANE_NO_OFFLOAD=1 mypy src/")
     assert exp_inline_no["mode"] == "test-slot"
+    exp_local_wins = gate.explain_rewrite("mypy src/", custom_rules=(["mypy"], ["mypy"]))
+    assert exp_local_wins["action"] == "passthrough" and exp_local_wins["matched_rule"] == "custom_local:mypy"
     monkeypatch.setenv("BOXLANE_NO_OFFLOAD", "1")
     exp_env_no = gate.explain_rewrite("mypy src/")
     assert exp_env_no["mode"] == "test-slot"
@@ -159,12 +161,20 @@ def test_hook_installer_guards_corrupt_json_shapes(tmp_path: pathlib.Path):
     assert gate.uninstall_hook("claude", base_home=h)[0] is False
     assert json.loads(claude_cfg.read_text(encoding="utf-8")) == ["not-an-object"]
 
-    # Non-dict "hooks" field
+    # Non-dict "hooks" field (and preview_hook_diff does not crash)
     claude_cfg.write_text(json.dumps({"hooks": ["bad"]}), encoding="utf-8")
     ok_i, msg_i = gate.install_hook("claude", base_home=h)
     ok_u, msg_u = gate.uninstall_hook("claude", base_home=h)
     assert ok_i is False and "hooks" in msg_i
     assert ok_u is False and "hooks" in msg_u
+    diff_bad = gate.preview_hook_diff("claude", base_home=h)
+    assert diff_bad is not None and "PreToolUse" in diff_bad["after_json"]
+
+    # Invalid syntax JSON rejected without clobbering existing file
+    claude_cfg.write_text("{not valid json", encoding="utf-8")
+    assert gate.install_hook("claude", base_home=h)[0] is False
+    assert gate.uninstall_hook("claude", base_home=h)[0] is False
+    assert claude_cfg.read_text(encoding="utf-8") == "{not valid json"
 
     # Non-list "PreToolUse" / "preToolUse" field
     claude_cfg.write_text(json.dumps({"hooks": {"PreToolUse": {"bad": 1}}}), encoding="utf-8")

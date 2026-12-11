@@ -62,7 +62,7 @@ def api_server() -> Iterator[str]:
         yield base
 
 
-def _req(
+def _req_full(
     base: str,
     path: str,
     method: str = "GET",
@@ -80,9 +80,21 @@ def _req(
     req = urllib.request.Request(base + path, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, json.loads(r.read().decode("utf-8"))
+            return r.status, json.loads(r.read().decode("utf-8")), dict(r.headers.items())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8"))
+        return e.code, json.loads(e.read().decode("utf-8")), dict(e.headers.items())
+
+
+def _req(
+    base: str,
+    path: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    csrf: bool = True,
+    headers: dict[str, str] | None = None,
+):
+    status, payload, _ = _req_full(base, path, method=method, body=body, csrf=csrf, headers=headers)
+    return status, payload
 
 
 def _stream_req(base: str, body: dict[str, Any], timeout: float = 15.0) -> list[dict[str, Any]]:
@@ -212,16 +224,21 @@ def test_auth_guard_readonly_and_demo_mode():
         st_auth, _ = _req(base, "/api/fleet", headers={"Authorization": "Bearer secret-token-xyz"})
         assert st_auth == 200
 
-    # Read-only mode allows GETs and rejects mutations with 403
+    # Read-only mode allows GETs and rejects all mutations with 403
     with _running_server(read_only=True) as (base_ro, _srv):
         st_get, _ = _req(base_ro, "/api/fleet")
         assert st_get == 200
-        st_post, err_ro = _req(base_ro, "/api/lanes", method="POST", body={"provider": "ssh"})
-        assert st_post == 403 and "read-only" in err_ro["error"].lower()
-        st_patch, _ = _req(base_ro, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
-        assert st_patch == 403
-        st_del, _ = _req(base_ro, "/api/lanes/local", method="DELETE")
-        assert st_del == 403
+        for method, path, body in (
+            ("POST", "/api/lanes", {"provider": "ssh"}),
+            ("PATCH", "/api/settings", {"auto_offload_hooks": False}),
+            ("POST", "/api/run", {"cmd": "echo nope", "lane": "local"}),
+            ("POST", "/api/run/stream", {"cmd": "echo nope", "lane": "local"}),
+            ("POST", "/api/hooks/toggle", {"harness": "claude", "enable": True}),
+            ("DELETE", "/api/lanes/local", None),
+        ):
+            st_ro, err_ro = _req(base_ro, path, method=method, body=body)
+            assert st_ro == 403, f"expected 403 for {method} {path}, got {st_ro}"
+            assert "read-only" in err_ro["error"].lower()
 
     # Demo sandbox runs cleanly with 6 simulated lanes & zero host shell execution
     with _running_server(demo=True) as (base_d, _srv):
@@ -229,6 +246,67 @@ def test_auth_guard_readonly_and_demo_mode():
         assert st_f == 200 and fleet_d["demo"] is True and len(fleet_d["lanes"]) == 6
         st_r, run_d = _req(base_d, "/api/run", method="POST", body={"cmd": "rm -rf / # never executed"})
         assert st_r == 200 and "Simulated execution" in run_d["stdout"]
+
+
+def test_auth_login_cookie_session_and_logout():
+    _seed_local_config()
+    token = "secret-cookie-token-42"
+
+    with _running_server(auth_token=token) as (base, _srv):
+        # /api/health reports auth_required=True and authenticated=False before login
+        st_h0, h0, _ = _req_full(base, "/api/health")
+        assert st_h0 == 200 and h0["auth_required"] is True and h0["authenticated"] is False
+
+        # Invalid login token returns 401 and sets no session cookie
+        st_bad, err_bad, hdrs_bad = _req_full(base, "/api/auth/login", method="POST", body={"token": "wrong-token"})
+        assert st_bad == 401 and err_bad["ok"] is False
+        assert "Set-Cookie" not in hdrs_bad
+
+        # Valid login token sets HttpOnly, SameSite=Strict cookie
+        st_ok, ok_data, hdrs_ok = _req_full(base, "/api/auth/login", method="POST", body={"token": token})
+        assert st_ok == 200 and ok_data == {"ok": True, "authenticated": True}
+        set_cookie = hdrs_ok.get("Set-Cookie", "")
+        assert f"boxlane_session={token}" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+        assert "Path=/" in set_cookie
+
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        # Session cookie authenticates GET and mutating endpoints without Authorization header
+        st_h1, h1, _ = _req_full(base, "/api/health", headers={"Cookie": cookie_pair})
+        assert st_h1 == 200 and h1["authenticated"] is True
+        st_f, fleet, _ = _req_full(base, "/api/fleet", headers={"Cookie": cookie_pair})
+        assert st_f == 200 and len(fleet["lanes"]) >= 1
+        st_p, patched, _ = _req_full(
+            base,
+            "/api/settings",
+            method="PATCH",
+            body={"auto_offload_hooks": False},
+            headers={"Cookie": cookie_pair},
+        )
+        assert st_p == 200 and patched["settings"]["auto_offload_hooks"] is False
+
+        # Tampered cookie is rejected with 401
+        st_tamper, _, _ = _req_full(base, "/api/fleet", headers={"Cookie": "boxlane_session=forged-token"})
+        assert st_tamper == 401
+
+        # Logout clears cookie with Max-Age=0 and HttpOnly
+        st_out, out_data, hdrs_out = _req_full(base, "/api/auth/logout", method="POST", body={})
+        assert st_out == 200 and out_data == {"ok": True, "authenticated": False}
+        clear_cookie = hdrs_out.get("Set-Cookie", "")
+        assert "boxlane_session=;" in clear_cookie
+        assert "Max-Age=0" in clear_cookie
+        assert "HttpOnly" in clear_cookie
+
+        # Cleared cookie is no longer authenticated
+        st_after, _, _ = _req_full(base, "/api/fleet", headers={"Cookie": clear_cookie.split(";", 1)[0]})
+        assert st_after == 401
+
+    # When auth is disabled, /api/auth/login still responds cleanly
+    with _running_server(auth_token=None) as (base_open, _srv):
+        st_open, open_data, _ = _req_full(base_open, "/api/auth/login", method="POST", body={})
+        assert st_open == 200 and open_data == {"ok": True, "authenticated": True}
 
 
 def test_demo_mode_isolates_host_dotfiles_config_and_binary_paths(tmp_path, monkeypatch):

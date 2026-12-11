@@ -148,6 +148,36 @@ def test_providers_check_ready_enforces_same_cwd_and_sibling_selection(tmp_path:
     finally:
         l_sb1.release()
 
+    # Freestyle multi-VM: repo_a busy on fs-1 -> check_ready routes directly to idle sibling fs-2
+    monkeypatch.setattr("boxlane.providers.freestyle._freestyle_bin", lambda: "/usr/local/bin/freestyle")
+    fs_drv = get_driver("freestyle")
+    fs_lane = {"id": "fs-pool", "provider": "freestyle", "vms": ["fs-1", "fs-2"], "job_slots": 2, "browser_slots": 1}
+    security.save_credentials("freestyle-fs-pool", {"api_key": "fs_test_123456789"})
+    l_fs1 = slots.try_acquire_slot(
+        lane_id="fs-pool", provider="freestyle", instance="fs-1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+    )
+    assert l_fs1 is not None
+    try:
+        ok_fs, _, chosen_fs = fs_drv.check_ready(fs_lane, is_browser=False, cwd=str(repo_a))
+        assert ok_fs is True and chosen_fs == "fs-2"
+        # Different repo can still share fs-1's 2nd job slot
+        ok_fs_b, _, chosen_fs_b = fs_drv.check_ready(fs_lane, is_browser=False, cwd=str(repo_b))
+        assert ok_fs_b is True and chosen_fs_b == "fs-1"
+        # When both VMs are busy on repo_a, check_ready reports unavailable
+        l_fs2 = slots.try_acquire_slot(
+            lane_id="fs-pool", provider="freestyle", instance="fs-2", is_browser=False,
+            job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+        )
+        assert l_fs2 is not None
+        try:
+            ok_none, _, inst_none = fs_drv.check_ready(fs_lane, is_browser=False, cwd=str(repo_a))
+            assert ok_none is False and inst_none is None
+        finally:
+            l_fs2.release()
+    finally:
+        l_fs1.release()
+
     # Daytona, Codespaces, and Simular reject same-repo cwd when slot 1 is busy on that cwd
     monkeypatch.setattr("boxlane.providers.codespaces._gh_bin", lambda: "/usr/bin/gh")
     cases = [

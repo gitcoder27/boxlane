@@ -1,7 +1,8 @@
-"""Unit tests for Boxlane remote sync, cache preservation, and provider execution fixes (T-BOX-01)."""
+"""Unit tests for Boxlane provider drivers, remote sync, budgets, and runway checks."""
 from __future__ import annotations
 
 import base64
+import datetime
 import io
 import json
 import os
@@ -9,6 +10,8 @@ import pathlib
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import types
 from typing import Any
 
@@ -258,7 +261,7 @@ def test_e2b_large_sync_reuse_command_exit_cli_output_and_safe_pause(
                 return types.SimpleNamespace(exit_code=0, stdout=pull_b64, stderr="")
             mode = exec_behavior["mode"]
             if mode == "exit_exc":
-                raise FakeCommandExitException(1, stdout="1 failed\n", stderr="AssertionError\n")
+                raise FakeCommandExitException(2, stdout="fail\n", stderr="err\n")
             if mode == "stream":
                 if on_stdout:
                     on_stdout("streamed-out\n")
@@ -317,8 +320,8 @@ def test_e2b_large_sync_reuse_command_exit_cli_output_and_safe_pause(
     # Large >250 KiB tarball uploaded via sbx.files.write, not argv
     assert len(written_files) == 1
     assert len(written_files[0][1]) > 250 * 1024
-    # AC3: CommandExitException returns rc=1, infra_error=False, breaker untripped, pull ran, usage recorded
-    assert res.rc == 1
+    # AC3: CommandExitException returns rc=2, infra_error=False, breaker untripped, pull ran, usage recorded
+    assert res.rc == 2
     assert res.infra_error is False
     assert health.check("e2b:e2b-main:sb-1")[0] is True
     assert (proj / "pulled" / "out.txt").read_bytes() == b"artifact-from-failed-run"
@@ -326,10 +329,19 @@ def test_e2b_large_sync_reuse_command_exit_cli_output_and_safe_pause(
     assert count == 1
     # AC4: capture_output=False wrote stdout and stderr to CLI streams
     captured = capsys.readouterr()
-    assert "1 failed\n" in captured.out
-    assert "AssertionError\n" in captured.err
+    assert "fail\n" in captured.out
+    assert "err\n" in captured.err
     # Idle pause was called once
     assert paused_count == 1
+
+    # CommandExitException with capture_output=True populates RunResult stdout/stderr cleanly
+    res_cap = drv.run(lane, RunRequest(cmd="pytest", workdir=proj, no_sync=True, capture_output=True), instance="sb-1")
+    assert res_cap.rc == 2
+    assert res_cap.infra_error is False
+    assert res_cap.stdout == "fail\n"
+    assert res_cap.stderr == "err\n"
+    assert health.check("e2b:e2b-main:sb-1")[0] is True
+    assert paused_count == 2
 
     # 2. Peer slot active -> beta_pause MUST NOT be called while slot #2 is busy
     other_repo = tmp_path / "other-repo"
@@ -353,8 +365,8 @@ def test_e2b_large_sync_reuse_command_exit_cli_output_and_safe_pause(
         cap2 = capsys.readouterr()
         assert cap2.out == "streamed-out\n"
         assert cap2.err == "streamed-err\n"
-        # Still 1 (did NOT pause while peer_lease is held)
-        assert paused_count == 1
+        # Still 2 (did NOT pause while peer_lease is held)
+        assert paused_count == 2
     finally:
         peer_lease.release()
 
@@ -367,8 +379,8 @@ def test_e2b_large_sync_reuse_command_exit_cli_output_and_safe_pause(
     assert res3.rc == EXIT_INFRA_UNAVAILABLE
     assert res3.infra_error is True
     assert health.check("e2b:e2b-main:sb-1")[0] is False
-    # Idle now -> paused_count incremented to 2
-    assert paused_count == 2
+    # Idle now -> paused_count incremented to 3
+    assert paused_count == 3
 
 
 def test_daytona_large_sync_cli_output_and_finally_stop(
@@ -397,6 +409,8 @@ def test_daytona_large_sync_cli_output_and_finally_stop(
                 assert len(cmd) < 2048
                 assert "--exclude .boxlane-node-hash" in cmd
                 assert "--exclude .boxlane-py-hash" in cmd
+                if mode.get("sync_rc", 0) != 0:
+                    return types.SimpleNamespace(exit_code=mode["sync_rc"], result="sync extract failed")
                 return types.SimpleNamespace(exit_code=0, result="")
             if mode["exec"] == "boom":
                 raise RuntimeError("exec exploded")
@@ -467,6 +481,14 @@ def test_daytona_large_sync_cli_output_and_finally_stop(
     finally:
         peer.release()
 
+    # 4. Non-zero sync extract exit_code trips circuit breaker and still stops idle sandbox in finally:
+    mode["sync_rc"] = 2
+    res_sync_fail = drv.run(lane, RunRequest(cmd="pytest", workdir=proj, capture_output=True), instance="dt-1")
+    assert res_sync_fail.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync_fail.infra_error is True
+    assert health.check("daytona:dt-main:dt-1")[0] is False
+    assert stopped == 3
+
 
 def test_simular_chunked_large_sync_sentinel_timeout_and_mcp_error(
     tmp_path: pathlib.Path,
@@ -482,10 +504,11 @@ def test_simular_chunked_large_sync_sentinel_timeout_and_mcp_error(
     shell_calls: list[dict[str, Any]] = []
     hibernated = 0
     slug = sync.slugify_project(proj)
-    mode = {"exec": "real"}
+    mode = {"exec": "real", "fail_sync_chunk": None}
+    sync_chunk_seen = 0
 
     def fake_mcp_call(api_key: str, tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> tuple[bool, Any]:
-        nonlocal hibernated
+        nonlocal hibernated, sync_chunk_seen
         if tool_name == "box_ensure":
             return True, {"ok": True}
         if tool_name == "box_hibernate":
@@ -502,6 +525,10 @@ def test_simular_chunked_large_sync_sentinel_timeout_and_mcp_error(
             p = subprocess.run(["bash", "-c", mapped], capture_output=True, text=True, check=False)
             assert p.returncode == 0
             return True, {"content": [{"text": p.stdout}]}
+        if mode["fail_sync_chunk"] is not None and ".b64" in cmd and "printf" in cmd:
+            sync_chunk_seen += 1
+            if sync_chunk_seen == mode["fail_sync_chunk"]:
+                return False, "HTTP 503: chunk write failed"
         # Chunk write or decode/extract -> verify size <= 48 KiB + small wrapper and execute in real bash!
         assert len(cmd) <= 48 * 1024 + 1024
         mapped = cmd.replace(f"/workspace/offload/{slug}", str(remote_dir_real))
@@ -545,6 +572,19 @@ def test_simular_chunked_large_sync_sentinel_timeout_and_mcp_error(
     assert res_err.infra_error is True
     assert health.check("simular:sim-main:main")[0] is False
     assert hibernated == 2
+
+    # 3. Sync chunk write failure cleans up partial remote file, trips breaker, and still hibernates
+    health.reset("simular:sim-main:main")
+    mode["exec"] = "real"
+    mode["fail_sync_chunk"] = 2
+    sync_chunk_seen = 0
+    shell_calls.clear()
+    res_sync_err = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, capture_output=True), instance="main")
+    assert res_sync_err.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync_err.infra_error is True
+    assert health.check("simular:sim-main:main")[0] is False
+    assert any("rm -f" in c["command"] and ".b64" in c["command"] for c in shell_calls)
+    assert hibernated == 3
 
 
 def test_codespaces_instabox_ssh_shared_sync_timeouts_and_cache_isolation(
@@ -619,7 +659,7 @@ def test_codespaces_instabox_ssh_shared_sync_timeouts_and_cache_isolation(
     assert info_b == {"status": "ok-key_b"}
     assert seen_keys == ["key_a", "key_b"]
 
-    # 4. SSH uses build_sync_extract_cmd
+    # 4. SSH uses build_sync_extract_cmd, TimeoutExpired -> rc=124 without tripping breaker, exit 255 trips breaker
     ssh_lane = {"id": "ssh-1", "provider": "ssh", "host": "10.0.0.5", "user": "ubuntu"}
     ssh_sync_cmds: list[str] = []
 
@@ -634,6 +674,23 @@ def test_codespaces_instabox_ssh_shared_sync_timeouts_and_cache_isolation(
     assert ssh_res.rc == 0
     assert len(ssh_sync_cmds) == 1
     assert "--exclude .boxlane-node-hash --exclude .boxlane-py-hash" in ssh_sync_cmds[0]
+
+    def fake_ssh_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[-2:] == ["bash", "-s"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh_timeout)
+    ssh_to = SSHProvider().run(ssh_lane, RunRequest(cmd="sleep 99", workdir=proj, no_sync=True, timeout_sec=10))
+    assert ssh_to.rc == 124
+    assert ssh_to.infra_error is False
+    assert health.check("ssh:ssh-1")[0] is True
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 255, stdout=b"", stderr=b"Connection reset"))
+    ssh_255 = SSHProvider().run(ssh_lane, RunRequest(cmd="echo hi", workdir=proj, no_sync=True, capture_output=True))
+    assert ssh_255.rc == EXIT_INFRA_UNAVAILABLE
+    assert ssh_255.infra_error is True
+    assert health.check("ssh:ssh-1")[0] is False
 
 
 def test_modal_explicit_creds_precedence_stale_profile_and_timeout(
@@ -712,3 +769,256 @@ def test_modal_explicit_creds_precedence_stale_profile_and_timeout(
     assert res_def.rc == 0
     assert observed_env["MODAL_PROFILE"] is None
     assert os.environ.get("MODAL_PROFILE") == "stale-profile"
+
+
+def test_freestyle_budget_docker_reserve_and_full_cap(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("boxlane.providers.freestyle._freestyle_bin", lambda: "/usr/local/bin/freestyle")
+    lane = {
+        "id": "fs-budget",
+        "provider": "freestyle",
+        "vms": ["vm-1"],
+        "monthly_vcpu_hrs_cap": 180.0,
+        "docker_reserve_vcpu_hrs": 20.0,
+    }
+    security.save_credentials("freestyle-fs-budget", {"api_key": "fs_budget_key"})
+    drv = FreestyleProvider()
+
+    # Prior-month usage must be ignored by Freestyle's monthly cap
+    ledger.record_usage("freestyle", {"month": "2020-01", "vcpu_hrs": 500.0})
+    assert drv.budget_status(lane, uses_docker=False)["used"] == 0.0
+
+    # Under unit cap (150 < 180 - 20 = 160): both unit and Docker jobs allowed
+    ledger.record_usage("freestyle", {"vcpu_hrs": 150.0})
+    assert drv.budget_status(lane, uses_docker=False)["ok"] is True
+    assert drv.budget_status(lane, uses_docker=True)["ok"] is True
+    assert drv.check_ready(lane, uses_docker=False) == (True, "ready", "vm-1")
+    assert drv.check_ready(lane, uses_docker=True) == (True, "ready", "vm-1")
+
+    # Inside Docker reserve band (165 >= 160, < 180): unit jobs blocked, Docker still allowed
+    ledger.record_usage("freestyle", {"vcpu_hrs": 15.0})
+    bud_unit = drv.budget_status(lane, uses_docker=False)
+    bud_docker = drv.budget_status(lane, uses_docker=True)
+    assert bud_unit["ok"] is False and "Docker" in bud_unit["reason"]
+    assert bud_docker["ok"] is True and bud_docker["reason"] == ""
+    ok_u, reason_u, inst_u = drv.check_ready(lane, uses_docker=False)
+    assert ok_u is False and "Docker" in reason_u and inst_u is None
+    assert drv.check_ready(lane, uses_docker=True) == (True, "ready", "vm-1")
+
+    # At/above full monthly cap (185 >= 180): both unit and Docker jobs blocked
+    ledger.record_usage("freestyle", {"vcpu_hrs": 20.0})
+    bud_full = drv.budget_status(lane, uses_docker=True)
+    assert bud_full["ok"] is False and "monthly cap" in bud_full["reason"]
+    ok_d, reason_d, inst_d = drv.check_ready(lane, uses_docker=True)
+    assert ok_d is False and "monthly cap" in reason_d and inst_d is None
+
+
+def test_modal_per_profile_usd_cap_failover():
+    fake_home = pathlib.Path(os.environ["HOME"])
+    (fake_home / ".modal.toml").write_text(
+        '[prof-a]\ntoken_id = "ak-a"\ntoken_secret = "as-a"\nactive = true\n\n'
+        '[prof-b]\ntoken_id = "ak-b"\ntoken_secret = "as-b"\n',
+        encoding="utf-8",
+    )
+    lane = {"id": "modal-cap", "provider": "modal", "local_budget_usd_per_profile": 25.0}
+    drv = ModalProvider()
+
+    # Prior-month spend on prof-a must not block current month
+    ledger.record_usage("modal", {"month": "2020-01", "profile": "prof-a", "est_usd": 99.0})
+    assert drv.check_ready(lane) == (True, "ready", "prof-a")
+
+    # Cap prof-a at $25 while prof-b stays under cap -> check_ready skips prof-a and selects prof-b
+    ledger.record_usage("modal", {"profile": "prof-a", "est_usd": 25.0})
+    ledger.record_usage("modal", {"profile": "prof-b", "est_usd": 4.5})
+    bud = drv.budget_status(lane)
+    assert bud["ok"] is True and bud["used"] == 29.5 and bud["cap"] == 50.0
+    assert drv.check_ready(lane) == (True, "ready", "prof-b")
+
+    # Once prof-b also hits $25 -> both budget_status and check_ready report cap reached
+    ledger.record_usage("modal", {"profile": "prof-b", "est_usd": 20.5})
+    bud_all = drv.budget_status(lane)
+    assert bud_all["ok"] is False and "$25/mo" in bud_all["reason"]
+    ok, reason, inst = drv.check_ready(lane)
+    assert ok is False and "$25/mo" in reason and inst is None
+
+
+def test_e2b_daytona_simular_and_codespaces_budget_caps(monkeypatch: pytest.MonkeyPatch):
+    # 1. E2B lifetime USD cap (includes prior-month usage)
+    e2b_lane = {"id": "e2b-cap", "provider": "e2b", "sandboxes": ["sb-1"], "local_budget_usd": 85.0}
+    security.save_credentials("e2b-e2b-cap", {"api_key": "e2b_cap_key"})
+    e2b_drv = E2BProvider()
+    ledger.record_usage("e2b", {"month": "2020-01", "est_usd": 50.0})
+    assert e2b_drv.budget_status(e2b_lane)["ok"] is True
+    assert e2b_drv.budget_status(e2b_lane)["used"] == 50.0
+    assert e2b_drv.check_ready(e2b_lane) == (True, "ready", "sb-1")
+    ledger.record_usage("e2b", {"est_usd": 35.0})
+    assert e2b_drv.budget_status(e2b_lane)["ok"] is False
+    ok_e2b, reason_e2b, inst_e2b = e2b_drv.check_ready(e2b_lane)
+    assert ok_e2b is False and "spend cap" in reason_e2b and inst_e2b is None
+
+    # 2. Daytona lifetime USD cap (includes prior-month usage)
+    dt_lane = {"id": "dt-cap", "provider": "daytona", "sandbox": "dt-1", "local_budget_usd": 85.0}
+    security.save_credentials("daytona-dt-cap", {"api_key": "dtn_cap_key"})
+    dt_drv = DaytonaProvider()
+    ledger.record_usage("daytona", {"month": "2020-01", "est_usd": 40.0})
+    assert dt_drv.budget_status(dt_lane)["ok"] is True
+    assert dt_drv.budget_status(dt_lane)["used"] == 40.0
+    assert dt_drv.check_ready(dt_lane) == (True, "ready", "dt-1")
+    ledger.record_usage("daytona", {"est_usd": 46.0})
+    assert dt_drv.budget_status(dt_lane)["ok"] is False
+    ok_dt, reason_dt, inst_dt = dt_drv.check_ready(dt_lane)
+    assert ok_dt is False and "spend cap" in reason_dt and inst_dt is None
+
+    # 3. Simular lifetime credit cap (includes prior-month usage)
+    sim_lane = {"id": "sim-cap", "provider": "simular", "box": "main", "local_budget_credits": 4500.0}
+    security.save_credentials("simular-sim-cap", {"api_key": "sbx_cap_key"})
+    sim_drv = SimularBoxProvider()
+    ledger.record_usage("simular", {"month": "2020-01", "est_credits": 2000.0})
+    assert sim_drv.budget_status(sim_lane)["ok"] is True
+    assert sim_drv.budget_status(sim_lane)["used"] == 2000.0
+    assert sim_drv.check_ready(sim_lane) == (True, "ready", "main")
+    ledger.record_usage("simular", {"est_credits": 2500.0})
+    assert sim_drv.budget_status(sim_lane)["ok"] is False
+    ok_sim, reason_sim, inst_sim = sim_drv.check_ready(sim_lane)
+    assert ok_sim is False and "credit cap" in reason_sim and inst_sim is None
+
+    # 4. Codespaces monthly core-hr cap (ignores prior-month usage)
+    monkeypatch.setattr("boxlane.providers.codespaces._gh_bin", lambda: "/usr/bin/gh")
+    cs_lane = {"id": "cs-cap", "provider": "codespaces", "repo": "org/dev", "monthly_core_hrs_cap": 108.0}
+    cs_drv = CodespacesProvider()
+    ledger.record_usage("codespaces", {"month": "2020-01", "core_hrs": 300.0})
+    assert cs_drv.budget_status(cs_lane)["used"] == 0.0
+    assert cs_drv.budget_status(cs_lane)["ok"] is True
+    assert cs_drv.check_ready(cs_lane) == (True, "ready", "org/dev")
+    ledger.record_usage("codespaces", {"core_hrs": 50.0})
+    assert cs_drv.budget_status(cs_lane)["ok"] is True and cs_drv.budget_status(cs_lane)["used"] == 50.0
+    ledger.record_usage("codespaces", {"core_hrs": 58.0})
+    assert cs_drv.budget_status(cs_lane)["ok"] is False
+    ok_cs, reason_cs, inst_cs = cs_drv.check_ready(cs_lane)
+    assert ok_cs is False and "core-hr cap" in reason_cs and inst_cs is None
+
+
+def test_instabox_check_ready_cooldown_runway_and_nonblocking_refresh(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("boxlane.providers.instabox._instabox_bin", lambda: "/usr/bin/instabox")
+    drv = InstaBoxProvider()
+    lane = {"id": "ib-rw", "provider": "instabox", "box": "worker-1", "min_runway_min": 10}
+    payload_box: dict[str, Any] = {"data": {}}
+
+    def fake_get(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload_box["data"]), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_get)
+
+    def _clear_cache() -> None:
+        with InstaBoxProvider._cache_lock:
+            InstaBoxProvider._info_cache.clear()
+            InstaBoxProvider._refreshing.clear()
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    future_iso = (now_utc + datetime.timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+    past_iso = (now_utc - datetime.timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+
+    # 1. Active cooldown_until (Z suffix) & camelCase cooldownUntil
+    for key in ("cooldown_until", "cooldownUntil"):
+        _clear_cache()
+        payload_box["data"] = {key: future_iso}
+        assert drv.check_ready(lane) == (False, "cooldown active", None)
+
+    # 2. Expired cooldown_until allows execution
+    _clear_cache()
+    payload_box["data"] = {"cooldown_until": past_iso, "remaining_minutes": 30}
+    assert drv.check_ready(lane) == (True, "ready", "worker-1")
+
+    # 3. remaining_minutes < min_runway_min blocks; >= allows
+    _clear_cache()
+    payload_box["data"] = {"remaining_minutes": 6.5}
+    assert drv.check_ready(lane) == (False, "low runway (6.5m < 10m)", None)
+    _clear_cache()
+    payload_box["data"] = {"remaining_minutes": 12.0}
+    assert drv.check_ready(lane) == (True, "ready", "worker-1")
+
+    # 4. remaining_seconds fallback
+    _clear_cache()
+    payload_box["data"] = {"remaining_seconds": 300}
+    assert drv.check_ready(lane) == (False, "low runway (5.0m < 10m)", None)
+
+    # 5. max_runtime_minutes - runtime_minutes calculation
+    _clear_cache()
+    payload_box["data"] = {"max_runtime_minutes": 60, "runtime_minutes": 54}
+    assert drv.check_ready(lane) == (False, "low runway (6.0m < 10m)", None)
+    _clear_cache()
+    payload_box["data"] = {"max_runtime_minutes": 60, "runtime_minutes": 20}
+    assert drv.check_ready(lane) == (True, "ready", "worker-1")
+
+    # 6. Non-blocking cold-cache probe & stale-cache background refresh (with deduplication)
+    _clear_cache()
+    lane_nb = {"id": "ib-nb", "provider": "instabox", "box": "worker-nb", "min_runway_min": 10}
+    cache_key = ("ib-nb", "worker-nb", "")
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    finished_ev = threading.Event()
+    bg_calls = {"count": 0, "payload": {"remaining_minutes": 4.0}}
+
+    def slow_get(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        bg_calls["count"] += 1
+        started_ev.set()
+        release_ev.wait(timeout=3.0)
+        try:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(bg_calls["payload"]), stderr="")
+        finally:
+            finished_ev.set()
+
+    monkeypatch.setattr(subprocess, "run", slow_get)
+
+    # Cold cache returns immediately with probing placeholder without blocking on slow_get
+    t0 = time.monotonic()
+    assert drv.check_ready(lane_nb, non_blocking=True) == (True, "ready", "worker-nb")
+    assert (time.monotonic() - t0) < 0.5
+    assert started_ev.wait(timeout=2.0)
+
+    # Second cold non_blocking call while refresh is in-flight deduplicates (_refreshing)
+    assert drv.check_ready(lane_nb, non_blocking=True) == (True, "ready", "worker-nb")
+    assert bg_calls["count"] == 1
+
+    release_ev.set()
+    assert finished_ev.wait(timeout=2.0)
+    # Wait briefly until cache entry is visible (stored right before thread removes _refreshing)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with InstaBoxProvider._cache_lock:
+            if cache_key in InstaBoxProvider._info_cache and cache_key not in InstaBoxProvider._refreshing:
+                break
+        time.sleep(0.01)
+
+    # Subsequent call uses fresh cached data without spawning subprocess
+    assert drv.check_ready(lane_nb, non_blocking=True) == (False, "low runway (4.0m < 10m)", None)
+    assert bg_calls["count"] == 1
+
+    # Backdate cache entry to make it stale -> non_blocking returns stale result immediately & triggers 1 bg refresh
+    with InstaBoxProvider._cache_lock:
+        ts_old, info_old, err_old = InstaBoxProvider._info_cache[cache_key]
+        InstaBoxProvider._info_cache[cache_key] = (ts_old - 120.0, info_old, err_old)
+
+    started_ev.clear()
+    release_ev.clear()
+    finished_ev.clear()
+    bg_calls["payload"] = {"remaining_minutes": 30.0}
+
+    assert drv.check_ready(lane_nb, non_blocking=True) == (False, "low runway (4.0m < 10m)", None)
+    assert started_ev.wait(timeout=2.0)
+    # Duplicate stale call while refresh in-flight still returns stale immediately without a 3rd subprocess
+    assert drv.check_ready(lane_nb, non_blocking=True) == (False, "low runway (4.0m < 10m)", None)
+    assert bg_calls["count"] == 2
+
+    release_ev.set()
+    assert finished_ev.wait(timeout=2.0)
+    deadline2 = time.monotonic() + 2.0
+    while time.monotonic() < deadline2:
+        with InstaBoxProvider._cache_lock:
+            cur = InstaBoxProvider._info_cache.get(cache_key)
+            if cur and cur[1] == {"remaining_minutes": 30.0} and cache_key not in InstaBoxProvider._refreshing:
+                break
+        time.sleep(0.01)
+
+    assert drv.check_ready(lane_nb, non_blocking=True) == (True, "ready", "worker-nb")
+    assert bg_calls["count"] == 2
