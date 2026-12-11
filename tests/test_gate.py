@@ -105,3 +105,76 @@ def test_global_pause_custom_rules_and_diff_preview(tmp_path: pathlib.Path):
     # Hook diff preview
     diff = gate.preview_hook_diff("claude", base_home=tmp_path)
     assert diff is not None and "PreToolUse" in diff["after_json"]
+
+
+def test_dual_flag_docker_offload_and_custom_patterns_override_builtin(monkeypatch):
+    from boxlane import config, platform as bl_platform
+
+    # Dead EXPLICIT_SLOT_RE removed & find_executable used
+    assert not hasattr(gate, "EXPLICIT_SLOT_RE")
+    monkeypatch.setattr(bl_platform, "find_executable", lambda name: f"/custom/bin/{name}")
+    assert gate.boxlane_bin() == "/custom/bin/boxlane"
+    assert gate.boxlane_gate_bin() == "/custom/bin/boxlane-gate"
+
+    # Combined Docker + test emits --docker
+    exp_dt = gate.explain_rewrite("docker compose build && pytest -q")
+    assert exp_dt["action"] == "rewrite" and exp_dt["mode"] == "offload"
+    assert exp_dt["uses_docker"] is True and exp_dt["is_browser"] is False
+    assert "run --docker -- " in exp_dt["rewritten"]
+
+    # Combined Docker + browser emits both --browser and --docker
+    exp_db = gate.explain_rewrite("docker compose up -d && npx playwright test")
+    assert exp_db["action"] == "rewrite" and exp_db["mode"] == "offload"
+    assert exp_db["uses_docker"] is True and exp_db["is_browser"] is True
+    assert "run --browser --docker -- " in exp_db["rewritten"]
+
+    # custom_offload_patterns overrides built-in TEST_BUILD_CMD_RE (mypy, tsc, eslint)
+    config.update_settings({"custom_offload_patterns": ["mypy", "tsc", "eslint"]})
+    for cmd, pat in (("mypy src/", "mypy"), ("tsc --noEmit", "tsc"), ("npx eslint src/", "eslint")):
+        exp = gate.explain_rewrite(cmd)
+        assert exp["action"] == "rewrite" and exp["mode"] == "offload"
+        assert exp["matched_rule"] == f"custom_offload:{pat}"
+        assert f"run -- {cmd}" in exp["rewritten"]
+
+    # Custom offload attaches --docker when matched
+    exp_cd = gate.explain_rewrite("docker compose build && mypy src/")
+    assert exp_cd["mode"] == "offload" and exp_cd["uses_docker"] is True
+    assert "run --docker -- " in exp_cd["rewritten"]
+
+    # Still honors inline NO_OFFLOAD and env BOXLANE_NO_OFFLOAD=1
+    exp_inline_no = gate.explain_rewrite("BOXLANE_NO_OFFLOAD=1 mypy src/")
+    assert exp_inline_no["mode"] == "test-slot"
+    monkeypatch.setenv("BOXLANE_NO_OFFLOAD", "1")
+    exp_env_no = gate.explain_rewrite("mypy src/")
+    assert exp_env_no["mode"] == "test-slot"
+
+
+def test_hook_installer_guards_corrupt_json_shapes(tmp_path: pathlib.Path):
+    h = tmp_path / "corrupt-home"
+    claude_cfg = h / ".claude" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True)
+    ag_cfg = h / ".gemini" / "config" / "hooks.json"
+    ag_cfg.parent.mkdir(parents=True)
+
+    # Non-dict root JSON
+    claude_cfg.write_text(json.dumps(["not-an-object"]), encoding="utf-8")
+    assert gate.install_hook("claude", base_home=h)[0] is False
+    assert gate.uninstall_hook("claude", base_home=h)[0] is False
+    assert json.loads(claude_cfg.read_text(encoding="utf-8")) == ["not-an-object"]
+
+    # Non-dict "hooks" field
+    claude_cfg.write_text(json.dumps({"hooks": ["bad"]}), encoding="utf-8")
+    ok_i, msg_i = gate.install_hook("claude", base_home=h)
+    ok_u, msg_u = gate.uninstall_hook("claude", base_home=h)
+    assert ok_i is False and "hooks" in msg_i
+    assert ok_u is False and "hooks" in msg_u
+
+    # Non-list "PreToolUse" / "preToolUse" field
+    claude_cfg.write_text(json.dumps({"hooks": {"PreToolUse": {"bad": 1}}}), encoding="utf-8")
+    assert gate.install_hook("claude", base_home=h)[0] is False
+    assert gate.uninstall_hook("claude", base_home=h)[0] is False
+
+    ag_cfg.write_text(json.dumps({"hooks": {"preToolUse": "not-a-list"}}), encoding="utf-8")
+    assert gate.install_hook("antigravity", base_home=h)[0] is False
+    assert gate.uninstall_hook("antigravity", base_home=h)[0] is False
+

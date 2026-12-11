@@ -102,10 +102,15 @@ class DaytonaProvider(ProviderDriver):
         if not h_ok:
             return False, h_reason, None
         info = slots.inspect_instance_slots(lane["id"], sb, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
-        if is_browser and info["any_busy"]:
-            return False, "busy", None
-        if not is_browser and (info["browser_busy"] > 0 or info["job_busy"] >= info["job_total"]):
-            return False, "busy", None
+        if is_browser:
+            if info["any_busy"]:
+                return False, "busy", None
+        else:
+            if info["browser_busy"] > 0 or info["job_busy"] >= info["job_total"]:
+                return False, "busy", None
+            jpaths = [slots.slot_lock_path(lane["id"], sb, "job", i) for i in range(1, info["job_total"] + 1)]
+            if cwd and slots.instance_has_active_cwd(jpaths, cwd):
+                return False, "same-repo busy", None
         return True, "ready", sb
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:

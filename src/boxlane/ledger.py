@@ -78,6 +78,19 @@ def _command_segments(cmd: str) -> list[str]:
     return cleaned
 
 
+def detect_workload_flags(
+    cmd: str | None,
+    *,
+    is_browser: bool = False,
+    uses_docker: bool = False,
+) -> tuple[bool, bool]:
+    """Independently detect browser and Docker execution across all command segments."""
+    segs = _command_segments(cmd or "")
+    has_browser = bool(is_browser) or any(BROWSER_EXEC_RE.search(s) for s in segs)
+    has_docker = bool(uses_docker) or any(DOCKER_EXEC_RE.search(s) for s in segs)
+    return has_browser, has_docker
+
+
 def classify_workload(cmd: str | None, is_browser: bool = False) -> str:
     if is_browser:
         return "browser"

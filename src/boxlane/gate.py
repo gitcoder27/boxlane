@@ -12,22 +12,16 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import sys
+import threading
 from typing import Any
 
-from boxlane import config
+from boxlane import config, ledger, platform as bl_platform
 from boxlane.paths import home_dir
 
 ALREADY_ROUTED_RE = re.compile(
     r"\b(boxlane|instabox-run|ib-run|freestyle-run|fs-run|modal-run|md-run|daytona-run|dt-run|"
     r"altare-run|al-run|e2b-run|eb-run|codespaces-run|cs-run|box-run|bx-run)\b"
-)
-EXPLICIT_SLOT_RE = re.compile(
-    r"^(?P<env>(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)*)"
-    r"(?:\S*/)?(?P<slot>browser-slot|test-slot)\s+"
-    r"(?P<rest>.+)$",
-    re.DOTALL,
 )
 SKIP_SAFETY_RE = re.compile(
     r"\b(sudo|git\s+push|rm\s+-rf|chmod|chown|mkfs|dd\s+if=|systemctl|dev\s+(start|stop|restart|logs|status|ls|doctor|takeover))\b"
@@ -125,11 +119,11 @@ LOCAL_REDIRECT_RE = re.compile(r"(?:^|[^0-9])>>?\s*(?!/dev/null\b)(?!&\d)")
 
 
 def boxlane_bin() -> str:
-    return shutil.which("boxlane") or "boxlane"
+    return bl_platform.find_executable("boxlane") or "boxlane"
 
 
 def boxlane_gate_bin() -> str:
-    return shutil.which("boxlane-gate") or f"{boxlane_bin()} gate"
+    return bl_platform.find_executable("boxlane-gate") or f"{boxlane_bin()} gate"
 
 
 def split_shell_segments(cmd: str) -> list[str]:
@@ -348,7 +342,8 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
 
     custom_offload, custom_local = _custom_rule_lists()
     bl = boxlane_bin()
-    uses_docker = bool(re.search(r"\bdocker(?:\s+compose|-compose)?\b", core, re.IGNORECASE))
+    segs, matched_browser, matched_test = _analyze_segments(core)
+    uses_docker = ledger.detect_workload_flags(core)[1] or any(ledger.DOCKER_EXEC_RE.search(s) for s in segs)
 
     local_pat = _matches_any_pattern(core, custom_local)
     if local_pat:
@@ -365,11 +360,11 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
             "uses_docker": uses_docker,
         }
 
-    segs, matched_browser, matched_test = _analyze_segments(core)
     offload_pat = _matches_any_pattern(core, custom_offload)
-    if offload_pat and not matched_browser and not matched_test:
+    no_offload = os.environ.get("BOXLANE_NO_OFFLOAD") == "1" or bool(NO_OFFLOAD_INLINE_RE.search(stripped))
+    if offload_pat and not no_offload:
         steps.append(f"Matched custom always-offload rule: {offload_pat}")
-        flags = " --docker" if uses_docker else ""
+        flags = (" --browser" if matched_browser else "") + (" --docker" if uses_docker else "")
         rewritten = _format_wrapped(prefix, f"{bl} run{flags}", core, sink)
         return {
             "action": "rewrite",
@@ -379,7 +374,7 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
             "reason": f"Auto-offloaded via custom rule ({offload_pat})",
             "steps": steps,
             "trailing_sink": sink.strip(),
-            "is_browser": False,
+            "is_browser": matched_browser,
             "uses_docker": uses_docker,
         }
 
@@ -387,7 +382,8 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
         steps.append("Classified as browser / Playwright workload")
         if _can_offload_browser(core, cd_target, segs, stripped):
             steps.append("No localhost, DB, or host-path dependency detected; eligible for remote offload")
-            rewritten = _format_wrapped(prefix, f"{bl} run --browser", core, sink)
+            docker_flag = " --docker" if uses_docker else ""
+            rewritten = _format_wrapped(prefix, f"{bl} run --browser{docker_flag}", core, sink)
             return {
                 "action": "rewrite",
                 "mode": "offload",
@@ -417,7 +413,8 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
         steps.append("Classified as test, build, or typecheck workload")
         if _can_offload_test(core, cd_target, segs, stripped):
             steps.append("Full suite or heavy build with no localhost/DB dependency; eligible for remote offload")
-            rewritten = _format_wrapped(prefix, f"{bl} run", core, sink)
+            docker_flag = " --docker" if uses_docker else ""
+            rewritten = _format_wrapped(prefix, f"{bl} run{docker_flag}", core, sink)
             return {
                 "action": "rewrite",
                 "mode": "offload",
@@ -596,23 +593,32 @@ def install_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tupl
     if cfg_path.is_file():
         try:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
         except Exception:
             return False, f"Existing config at {cfg_path} is not valid JSON"
+        if not isinstance(loaded, dict):
+            return False, f"Existing config at {cfg_path} must be a JSON object"
+        data = loaded
 
-    if target["schema"] == "antigravity":
-        hooks = data.setdefault("hooks", {})
-        pre = hooks.setdefault("preToolUse", [])
-        if not any("boxlane" in json.dumps(e) for e in pre):
+    if "hooks" not in data:
+        data["hooks"] = {}
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict):
+        return False, f"Existing config at {cfg_path} has non-object `hooks` field"
+
+    hook_key = "preToolUse" if target["schema"] == "antigravity" else "PreToolUse"
+    if hook_key not in hooks:
+        hooks[hook_key] = []
+    pre = hooks[hook_key]
+    if not isinstance(pre, list):
+        return False, f"Existing config at {cfg_path} has non-list `hooks.{hook_key}` field"
+
+    if not any("boxlane" in json.dumps(e) for e in pre):
+        if target["schema"] == "antigravity":
             pre.append({"matcher": "run_command", "command": cmd})
-    else:
-        hooks = data.setdefault("hooks", {})
-        pre = hooks.setdefault("PreToolUse", [])
-        if not any("boxlane" in json.dumps(e) for e in pre):
+        else:
             pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]})
 
-    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.tmp")
+    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cfg_path)
     return True, f"Installed Boxlane PreToolUse hook for {target['name']} at {cfg_path}"
@@ -629,12 +635,18 @@ def uninstall_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tu
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:
         return False, f"Cannot parse {cfg_path}"
-    hooks = data.get("hooks")
-    if isinstance(hooks, dict):
+    if not isinstance(data, dict):
+        return False, f"Existing config at {cfg_path} must be a JSON object"
+    if "hooks" in data:
+        hooks = data["hooks"]
+        if not isinstance(hooks, dict):
+            return False, f"Existing config at {cfg_path} has non-object `hooks` field"
         for key in ("PreToolUse", "preToolUse"):
-            if isinstance(hooks.get(key), list):
+            if key in hooks:
+                if not isinstance(hooks[key], list):
+                    return False, f"Existing config at {cfg_path} has non-list `hooks.{key}` field"
                 hooks[key] = [e for e in hooks[key] if "boxlane" not in json.dumps(e)]
-    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.tmp")
+    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cfg_path)
     return True, f"Removed Boxlane hook from {target['name']}"
@@ -656,16 +668,22 @@ def preview_hook_diff(harness_id: str, base_home: pathlib.Path | None = None) ->
         except Exception:
             before = {}
     after = json.loads(json.dumps(before))
-    if target["schema"] == "antigravity":
-        entry = {"matcher": "run_command", "command": cmd}
-        pre = after.setdefault("hooks", {}).setdefault("preToolUse", [])
-        if not any("boxlane" in json.dumps(e) for e in pre):
-            pre.append(entry)
-    else:
-        entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}
-        pre = after.setdefault("hooks", {}).setdefault("PreToolUse", [])
-        if not any("boxlane" in json.dumps(e) for e in pre):
-            pre.append(entry)
+    hook_key = "preToolUse" if target["schema"] == "antigravity" else "PreToolUse"
+    entry = (
+        {"matcher": "run_command", "command": cmd}
+        if target["schema"] == "antigravity"
+        else {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}
+    )
+    hooks = after.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        after["hooks"] = hooks
+    pre = hooks.get(hook_key)
+    if not isinstance(pre, list):
+        pre = []
+        hooks[hook_key] = pre
+    if not any("boxlane" in json.dumps(e) for e in pre):
+        pre.append(entry)
     return {
         "id": target["id"],
         "name": target["name"],

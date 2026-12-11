@@ -413,6 +413,38 @@ def _write_meta(
     os.write(fd, payload)
 
 
+def _release_fds(fds: list[int]) -> None:
+    for held in fds:
+        try:
+            fcntl.flock(held, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(held)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _acquire_lock(lane_id: str, instance: str) -> Iterator[None]:
+    """Short exclusive flock serializing check + acquire + metadata write per (lane, instance)."""
+    ensure_dirs()
+    path = str(lock_dir() / f"acquire-{safe_key(lane_id)}-{safe_key(instance)}.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def try_acquire_slot(
     *,
     lane_id: str,
@@ -427,74 +459,92 @@ def try_acquire_slot(
     prevent_same_cwd: bool = True,
 ) -> SlotLease | None:
     """Atomically acquire a free slot (or exclusive browser + all job slots) on an instance."""
+    if is_browser and browser_slots <= 0:
+        return None
     job_paths = [slot_lock_path(lane_id, instance, "job", i) for i in range(1, max(1, job_slots) + 1)]
     browser_paths = [slot_lock_path(lane_id, instance, "browser", i) for i in range(1, max(0, browser_slots) + 1)]
 
-    if is_browser:
-        if browser_slots <= 0:
+    with _acquire_lock(lane_id, instance):
+        if prevent_same_cwd and cwd and instance_has_active_cwd(job_paths + browser_paths, cwd):
             return None
-        bpath = browser_paths[0]
-        bfd = _try_acquire_fd(bpath)
-        if bfd is None:
-            return None
-        fds = [bfd]
-        paths = [bpath]
-        if exclusive_browser:
-            for idx, jp in enumerate(job_paths, start=1):
-                jfd = _try_acquire_fd(jp)
-                if jfd is None:
-                    for held in fds:
-                        try:
-                            fcntl.flock(held, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        os.close(held)
-                    return None
+
+        if is_browser:
+            b_idx = 0
+            bpath = ""
+            bfd: int | None = None
+            for idx, bp in enumerate(browser_paths, start=1):
+                fd = _try_acquire_fd(bp)
+                if fd is not None:
+                    b_idx = idx
+                    bpath = bp
+                    bfd = fd
+                    break
+            if bfd is None:
+                return None
+
+            fds = [bfd]
+            paths = [bpath]
+            job_fds: list[tuple[int, int]] = []
+            if exclusive_browser:
+                for idx, jp in enumerate(job_paths, start=1):
+                    jfd = _try_acquire_fd(jp)
+                    if jfd is None:
+                        _release_fds(fds)
+                        return None
+                    fds.append(jfd)
+                    paths.append(jp)
+                    job_fds.append((idx, jfd))
+
+            try:
+                for idx, jfd in job_fds:
+                    _write_meta(
+                        jfd,
+                        lane_id=lane_id,
+                        provider=provider,
+                        instance=instance,
+                        kind="job",
+                        slot=idx,
+                        cwd=cwd,
+                        cmd=cmd,
+                        exclusive=True,
+                    )
                 _write_meta(
-                    jfd,
+                    bfd,
                     lane_id=lane_id,
                     provider=provider,
                     instance=instance,
-                    kind="job",
-                    slot=idx,
+                    kind="browser",
+                    slot=b_idx,
                     cwd=cwd,
                     cmd=cmd,
-                    exclusive=True,
+                    exclusive=False,
                 )
-                fds.append(jfd)
-                paths.append(jp)
-        _write_meta(
-            bfd,
-            lane_id=lane_id,
-            provider=provider,
-            instance=instance,
-            kind="browser",
-            slot=1,
-            cwd=cwd,
-            cmd=cmd,
-            exclusive=False,
-        )
-        return SlotLease(lane_id, instance, 1, True, fds, paths)
+            except Exception:
+                _release_fds(fds)
+                raise
+            return SlotLease(lane_id, instance, b_idx, True, fds, paths)
 
-    # Non-browser job slot
-    if prevent_same_cwd and cwd and instance_has_active_cwd(job_paths + browser_paths, cwd):
+        # Non-browser job slot
+        for idx, jp in enumerate(job_paths, start=1):
+            jfd = _try_acquire_fd(jp)
+            if jfd is not None:
+                try:
+                    _write_meta(
+                        jfd,
+                        lane_id=lane_id,
+                        provider=provider,
+                        instance=instance,
+                        kind="job",
+                        slot=idx,
+                        cwd=cwd,
+                        cmd=cmd,
+                        exclusive=False,
+                    )
+                except Exception:
+                    _release_fds([jfd])
+                    raise
+                return SlotLease(lane_id, instance, idx, False, [jfd], [jp])
         return None
-    for idx, jp in enumerate(job_paths, start=1):
-        jfd = _try_acquire_fd(jp)
-        if jfd is not None:
-            _write_meta(
-                jfd,
-                lane_id=lane_id,
-                provider=provider,
-                instance=instance,
-                kind="job",
-                slot=idx,
-                cwd=cwd,
-                cmd=cmd,
-                exclusive=False,
-            )
-            return SlotLease(lane_id, instance, idx, False, [jfd], [jp])
-    return None
 
 
 def inspect_instance_slots(
@@ -561,10 +611,15 @@ def inspect_instance_slots(
 
 def kill_slot_job(slot_id: str) -> tuple[bool, str]:
     """Safely terminate the runner holding `lane_id:instance:kind:slot` after verifying PID ownership."""
-    parts = slot_id.split(":")
-    if len(parts) != 4:
+    if ":" not in slot_id:
         return False, "invalid slot_id format"
-    lane_id, instance, kind, slot_str = parts
+    lane_id, rest = slot_id.split(":", 1)
+    rest_parts = rest.rsplit(":", 2)
+    if len(rest_parts) != 3:
+        return False, "invalid slot_id format"
+    instance, kind, slot_str = rest_parts
+    if not lane_id or not instance:
+        return False, "invalid slot_id format"
     try:
         slot = int(slot_str)
     except ValueError:

@@ -182,6 +182,9 @@ class SimularBoxProvider(ProviderDriver):
         else:
             if info["browser_busy"] > 0 or info["job_busy"] >= info["job_total"]:
                 return False, "busy", None
+            jpaths = [slots.slot_lock_path(lane["id"], box, "job", i) for i in range(1, info["job_total"] + 1)]
+            if cwd and slots.instance_has_active_cwd(jpaths, cwd):
+                return False, "same-repo busy", None
         return True, "ready", box
 
     def _hibernate_if_idle(self, lane: dict[str, Any], box: str) -> None:

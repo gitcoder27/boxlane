@@ -102,3 +102,194 @@ def test_e2b_daytona_codespaces_implement_advertised_ops():
             assert type(drv).pause is not ProviderDriver.pause
         if drv.meta.supports_prune:
             assert type(drv).prune is not ProviderDriver.prune
+
+
+def test_detect_flags_combined_docker_and_browser_routes_to_docker_lane():
+    assert router.detect_flags("docker compose up -d && npx playwright test") == (True, True)
+    assert router.detect_flags("docker compose up -d && echo hi", explicit_browser=True) == (True, True)
+    assert router.detect_flags("docker compose build && pytest -q") == (False, True)
+    assert router.detect_flags("echo docker playwright") == (False, False)
+
+    lanes = [
+        {"id": "modal", "provider": "modal", "enabled": True, "supports_browser": True, "supports_docker": False, "max_timeout_sec": 840},
+        {"id": "e2b", "provider": "e2b", "enabled": True, "supports_browser": True, "supports_docker": False, "max_timeout_sec": 1800},
+        {"id": "local", "provider": "local", "enabled": True, "supports_browser": True, "supports_docker": True, "max_timeout_sec": 900, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+    ]
+    is_b, uses_d = router.detect_flags("docker compose up -d && npx playwright test")
+    sim = router.simulate_route(lanes, is_browser=is_b, uses_docker=uses_d, timeout_sec=300)
+    assert sim["selected_lane"] == "local"
+    reasons = {s["lane_id"]: s["reason"] for s in sim["skipped"]}
+    assert reasons["modal"] == "no Docker support"
+    assert reasons["e2b"] == "no Docker support"
+
+
+def test_providers_check_ready_enforces_same_cwd_and_sibling_selection(tmp_path: pathlib.Path, monkeypatch):
+    from boxlane import security, slots
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    # E2B multi-instance: repo_a busy on sb-1 -> check_ready routes directly to idle sibling sb-2
+    e2b_drv = get_driver("e2b")
+    e2b_lane = {"id": "e2b-pool", "provider": "e2b", "sandboxes": ["sb-1", "sb-2"], "job_slots": 2, "browser_slots": 1}
+    security.save_credentials("e2b-e2b-pool", {"api_key": "e2b_test_123456789"})
+    l_sb1 = slots.try_acquire_slot(
+        lane_id="e2b-pool", provider="e2b", instance="sb-1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+    )
+    assert l_sb1 is not None
+    try:
+        ok, _, chosen = e2b_drv.check_ready(e2b_lane, is_browser=False, cwd=str(repo_a))
+        assert ok is True and chosen == "sb-2"
+        # Different repo can still use sb-1's 2nd job slot
+        ok_b, _, chosen_b = e2b_drv.check_ready(e2b_lane, is_browser=False, cwd=str(repo_b))
+        assert ok_b is True and chosen_b == "sb-1"
+    finally:
+        l_sb1.release()
+
+    # Daytona, Codespaces, and Simular reject same-repo cwd when slot 1 is busy on that cwd
+    monkeypatch.setattr("boxlane.providers.codespaces._gh_bin", lambda: "/usr/bin/gh")
+    cases = [
+        ("daytona", {"id": "dt-1", "provider": "daytona", "sandbox": "box-dt", "job_slots": 2, "browser_slots": 1}, "box-dt", {"api_key": "dtn_test_123456789"}),
+        ("codespaces", {"id": "cs-1", "provider": "codespaces", "repo": "org/dev", "job_slots": 2, "browser_slots": 1}, "org/dev", {}),
+        ("simular", {"id": "sim-1", "provider": "simular", "box": "main", "job_slots": 2, "browser_slots": 1}, "main", {"api_key": "sbx_test_123456789"}),
+    ]
+    for kind, lane, inst, creds in cases:
+        drv = get_driver(kind)
+        if creds:
+            security.save_credentials(f"{kind}-{lane['id']}", creds)
+        lease = slots.try_acquire_slot(
+            lane_id=lane["id"], provider=kind, instance=inst, is_browser=False,
+            job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest",
+        )
+        assert lease is not None
+        try:
+            ok_same, reason_same, _ = drv.check_ready(lane, is_browser=False, cwd=str(repo_a))
+            assert ok_same is False and reason_same == "same-repo busy"
+            ok_diff, _, inst_diff = drv.check_ready(lane, is_browser=False, cwd=str(repo_b))
+            assert ok_diff is True and inst_diff == inst
+        finally:
+            lease.release()
+
+
+def test_dispatch_retries_same_lane_instances_before_cascading(tmp_path: pathlib.Path, monkeypatch):
+    from boxlane import security
+
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {"id": "e2b-pool", "provider": "e2b", "enabled": True, "sandboxes": ["sb-1", "sb-2"], "supports_browser": True, "supports_docker": False, "max_timeout_sec": 1800},
+            {"id": "local", "provider": "local", "enabled": True, "supports_browser": True, "supports_docker": True, "max_timeout_sec": 900, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+        ],
+    })
+    security.save_credentials("e2b-e2b-pool", {"api_key": "e2b_test_123456789"})
+    e2b_drv = get_driver("e2b")
+
+    # Scenario 1: sb-1 returns slot_busy, sb-2 succeeds -> stays on e2b-pool without cascading to local
+    attempts: list[str | None] = []
+
+    def fake_run_second_ok(lane, req, instance=None):
+        attempts.append(instance)
+        if instance == "sb-1":
+            return RunResult(rc=health.EXIT_SLOT_BUSY, lane_id=lane["id"], provider="e2b", instance="sb-1", duration_sec=0.05, slot_busy=True, reason="sandbox busy")
+        return RunResult(rc=0, lane_id=lane["id"], provider="e2b", instance=str(instance), duration_sec=0.1, stdout="ok-from-sb2")
+
+    monkeypatch.setattr(e2b_drv, "run", fake_run_second_ok)
+    res = router.dispatch(RunRequest(cmd="echo hi", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res.rc == 0
+    assert res.lane_id == "e2b-pool"
+    assert res.instance == "sb-2"
+    assert attempts == ["sb-1", "sb-2"]
+
+    # Scenario 2: both sb-1 and sb-2 return slot_busy -> tries both, then cascades to local
+    attempts_all_busy: list[str | None] = []
+
+    def fake_run_all_busy(lane, req, instance=None):
+        attempts_all_busy.append(instance)
+        return RunResult(rc=health.EXIT_SLOT_BUSY, lane_id=lane["id"], provider="e2b", instance=str(instance), duration_sec=0.05, slot_busy=True, reason="sandbox busy")
+
+    monkeypatch.setattr(e2b_drv, "run", fake_run_all_busy)
+    res2 = router.dispatch(RunRequest(cmd="echo cascaded", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res2.rc == 0
+    assert res2.lane_id == "local"
+    assert "cascaded" in res2.stdout
+    assert attempts_all_busy == ["sb-1", "sb-2"]
+
+
+def test_dispatch_exhausted_fleet_and_missing_pin_lane_logged(tmp_path: pathlib.Path):
+    from boxlane import ledger
+
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {"id": "ssh-disabled", "provider": "ssh", "enabled": False, "host": "10.0.0.1"},
+            {"id": "local", "provider": "local", "enabled": True, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+        ],
+    })
+
+    # Missing pin_lane reports exact clear reason and logs rc=125 event
+    res_pin = router.dispatch(
+        RunRequest(cmd="pytest -q", workdir=tmp_path, capture_output=True),
+        pin_lane="nonexistent",
+        verbose=False,
+    )
+    assert res_pin.rc == 125
+    assert res_pin.reason == "lane 'nonexistent' not found"
+    assert "lane 'nonexistent' not found" in res_pin.stderr
+
+    # Exhausted fleet (no local fallback, only lane disabled) logs rc=125 event with skipped reasons
+    res_exh = router.dispatch(
+        RunRequest(cmd="pytest -q", workdir=tmp_path, capture_output=True),
+        allow_local_fallback=False,
+        verbose=False,
+    )
+    assert res_exh.rc == 125
+
+    events = ledger.read_events(limit=10)
+    assert len(events) == 2
+    assert events[0]["rc"] == 125 and events[0]["ok"] is False and events[0]["lane_id"] == "none"
+    assert any(s["lane_id"] == "ssh-disabled" and s["reason"] == "disabled" for s in events[0]["skipped"])
+    assert events[1]["rc"] == 125 and events[1]["ok"] is False and events[1]["pinned"] is True
+
+
+def test_fleet_snapshot_partial_vs_full_degradation(tmp_path: pathlib.Path):
+    from boxlane import security, slots
+
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {"id": "e2b-pool", "provider": "e2b", "enabled": True, "sandboxes": ["sb-1", "sb-2"], "job_slots": 2, "browser_slots": 1},
+            {"id": "local", "provider": "local", "enabled": True},
+        ],
+    })
+    security.save_credentials("e2b-e2b-pool", {"api_key": "e2b_test_123456789"})
+
+    # 1 of 2 instances tripped, healthy sibling idle -> state remains "ready", partial degradation in ready_reason
+    health.record("e2b:e2b-pool:sb-1", False, reason="timeout", fail_ttl=60.0)
+    snap1 = router.fleet_snapshot()
+    card1 = next(c for c in snap1["lanes"] if c["id"] == "e2b-pool")
+    assert card1["state"] == "ready"
+    assert "1/2" in card1["ready_reason"] and "degraded" in card1["ready_reason"]
+
+    # 1 of 2 instances tripped, healthy sibling busy -> state remains "busy", partial degradation surfaced
+    lease = slots.try_acquire_slot(
+        lane_id="e2b-pool", provider="e2b", instance="sb-2", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(tmp_path), cmd="pytest",
+    )
+    assert lease is not None
+    try:
+        snap2 = router.fleet_snapshot()
+        card2 = next(c for c in snap2["lanes"] if c["id"] == "e2b-pool")
+        assert card2["state"] == "busy"
+        assert "1/2" in card2["ready_reason"] and "degraded" in card2["ready_reason"]
+    finally:
+        lease.release()
+
+    # All instances tripped -> state is "degraded"
+    health.record("e2b:e2b-pool:sb-2", False, reason="unreachable", fail_ttl=60.0)
+    snap3 = router.fleet_snapshot()
+    card3 = next(c for c in snap3["lanes"] if c["id"] == "e2b-pool")
+    assert card3["state"] == "degraded"
+

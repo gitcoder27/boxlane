@@ -148,10 +148,14 @@ class E2BProvider(ProviderDriver):
             if not h_ok:
                 continue
             info = slots.inspect_instance_slots(lane["id"], sb, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
-            if is_browser and not info["any_busy"]:
-                return True, "ready", sb
-            if not is_browser and info["browser_busy"] == 0 and info["job_busy"] < info["job_total"]:
-                return True, "ready", sb
+            if is_browser:
+                if not info["any_busy"]:
+                    return True, "ready", sb
+            else:
+                if info["browser_busy"] == 0 and info["job_busy"] < info["job_total"]:
+                    jpaths = [slots.slot_lock_path(lane["id"], sb, "job", i) for i in range(1, info["job_total"] + 1)]
+                    if not (cwd and slots.instance_has_active_cwd(jpaths, cwd)):
+                        return True, "ready", sb
         return False, "all E2B sandboxes busy or unhealthy", None
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:

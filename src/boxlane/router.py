@@ -13,10 +13,7 @@ from boxlane.security import redacted_credentials_summary
 
 
 def detect_flags(cmd: str, explicit_browser: bool = False, explicit_docker: bool = False) -> tuple[bool, bool]:
-    wl = ledger.classify_workload(cmd, is_browser=explicit_browser)
-    is_browser = explicit_browser or wl == "browser"
-    uses_docker = explicit_docker or wl == "docker"
-    return is_browser, uses_docker
+    return ledger.detect_workload_flags(cmd, is_browser=explicit_browser, uses_docker=explicit_docker)
 
 
 def lane_skip_reason(
@@ -121,6 +118,48 @@ def simulate_route(
     }
 
 
+def _pick_untried_instance(
+    drv: Any,
+    lane: dict[str, Any],
+    remaining: list[str],
+    *,
+    is_browser: bool,
+    uses_docker: bool,
+    cwd: str,
+) -> str | None:
+    """Pick the first healthy, slot-available candidate from `remaining` untried instances."""
+    provider = str(lane.get("provider") or "")
+    lane_id = str(lane.get("id") or "")
+    if provider == "modal":
+        cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
+        max_slots = drv._max_slots(lane) if hasattr(drv, "_max_slots") else int(lane.get("job_slots", 8))
+        for cand in remaining:
+            used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=cand)
+            if used >= cap_per:
+                continue
+            info = slots.inspect_instance_slots(lane_id, cand, job_slots=max_slots, browser_slots=0)
+            if info["job_busy"] < max_slots:
+                return cand
+        return None
+
+    job_slots = int(lane.get("job_slots", 2))
+    browser_slots = int(lane.get("browser_slots", 1))
+    for cand in remaining:
+        h_ok, _ = health.check(f"{provider}:{lane_id}:{cand}")
+        if not h_ok:
+            continue
+        info = slots.inspect_instance_slots(lane_id, cand, job_slots=job_slots, browser_slots=browser_slots)
+        if is_browser:
+            if not info["any_busy"]:
+                return cand
+        else:
+            if info["browser_busy"] == 0 and info["job_busy"] < info["job_total"]:
+                jpaths = [slots.slot_lock_path(lane_id, cand, "job", i) for i in range(1, info["job_total"] + 1)]
+                if not (cwd and slots.instance_has_active_cwd(jpaths, cwd)):
+                    return cand
+    return None
+
+
 def dispatch(
     req: RunRequest,
     *,
@@ -131,6 +170,7 @@ def dispatch(
 ) -> RunResult:
     """Route a RunRequest through configured lanes in priority order with automatic failover cascade."""
     t_route = time.monotonic()
+    t_start_wall = time.time()
     cfg = config.load_config()
     lanes = cfg["lanes"]
     is_browser, uses_docker = detect_flags(req.cmd, req.is_browser, req.uses_docker)
@@ -139,8 +179,11 @@ def dispatch(
 
     skipped: list[dict[str, Any]] = []
     last_reason = "no eligible lane available"
+    pin_missing = bool(pin_lane) and not any(l.get("id") == pin_lane for l in lanes)
+    if pin_missing:
+        last_reason = f"lane '{pin_lane}' not found"
 
-    for idx, lane in enumerate(lanes, start=1):
+    for idx, lane in enumerate([] if pin_missing else lanes, start=1):
         why = lane_skip_reason(
             lane,
             is_browser=is_browser,
@@ -152,6 +195,9 @@ def dispatch(
         if why:
             if not pin_lane:
                 skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": why})
+            elif lane["id"] == pin_lane:
+                skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": why})
+                last_reason = f"{lane['id']}: {why}"
             continue
 
         drv = get_driver(lane["provider"])
@@ -164,55 +210,109 @@ def dispatch(
             last_reason = f"{lane['id']}: {reason}"
             continue
 
-        wait_sec = round(time.monotonic() - t_route, 2)
-        if verbose and not req.capture_output:
-            sys.stderr.write(f"[boxlane] lane #{idx} `{lane['id']}` ({lane['provider']}:{inst}) ← {req.cmd[:100]}\n")
-            sys.stderr.flush()
+        all_instances = list(dict.fromkeys(drv.instances(lane)))
+        if inst and inst not in all_instances:
+            all_instances.insert(0, inst)
+        max_attempts = max(1, len(all_instances))
+        tried_instances: set[str] = set()
+        candidate = inst
 
-        job_t0 = time.time()
-        slots.set_dispatch_context(source=source, skipped=skipped)
-        try:
-            res = drv.run(lane, req, instance=inst)
-        finally:
-            slots.clear_dispatch_context()
-
-        if res.slot_busy:
-            skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": res.reason or "slot busy"})
-            last_reason = f"{lane['id']}: slot busy"
-            continue
-
-        if res.infra_error:
-            skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": res.reason or "infra error"})
-            last_reason = f"{lane['id']}: {res.reason or 'infra error'}"
+        for _attempt in range(max_attempts):
+            wait_sec = round(time.monotonic() - t_route, 2)
             if verbose and not req.capture_output:
-                sys.stderr.write(f"[boxlane] lane `{lane['id']}` failed ({res.reason}); cascading to next lane...\n")
+                sys.stderr.write(f"[boxlane] lane #{idx} `{lane['id']}` ({lane['provider']}:{candidate}) ← {req.cmd[:100]}\n")
                 sys.stderr.flush()
-            continue
 
-        ledger.record_event(
-            lane_id=lane["id"],
-            provider=lane["provider"],
-            instance=res.instance,
-            cmd=req.cmd,
-            cwd=str(req.workdir),
-            rc=res.rc,
-            started_epoch=job_t0,
-            ended_epoch=time.time(),
-            is_browser=is_browser,
-            stage_idx=idx,
-            wait_sec=wait_sec,
-            skipped=skipped,
-            source=source,
-            pinned=bool(pin_lane),
-        )
-        return res
+            job_t0 = time.time()
+            slots.set_dispatch_context(source=source, skipped=skipped)
+            try:
+                res = drv.run(lane, req, instance=candidate)
+            finally:
+                slots.clear_dispatch_context()
 
+            if candidate:
+                tried_instances.add(candidate)
+            if res.instance:
+                tried_instances.add(res.instance)
+
+            if res.slot_busy:
+                remaining = [i for i in all_instances if i not in tried_instances]
+                next_candidate: str | None = None
+                if remaining:
+                    re_ready, _re_reason, re_inst = drv.check_ready(
+                        lane,
+                        is_browser=is_browser,
+                        uses_docker=uses_docker,
+                        cwd=str(req.workdir),
+                    )
+                    if re_ready:
+                        if re_inst and re_inst not in tried_instances:
+                            next_candidate = re_inst
+                        else:
+                            next_candidate = _pick_untried_instance(
+                                drv,
+                                lane,
+                                remaining,
+                                is_browser=is_browser,
+                                uses_docker=uses_docker,
+                                cwd=str(req.workdir),
+                            )
+                if next_candidate:
+                    candidate = next_candidate
+                    continue
+                skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": res.reason or "slot busy"})
+                last_reason = f"{lane['id']}: {res.reason or 'slot busy'}"
+                break
+
+            if res.infra_error:
+                skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": res.reason or "infra error"})
+                last_reason = f"{lane['id']}: {res.reason or 'infra error'}"
+                if verbose and not req.capture_output:
+                    sys.stderr.write(f"[boxlane] lane `{lane['id']}` failed ({res.reason}); cascading to next lane...\n")
+                    sys.stderr.flush()
+                break
+
+            ledger.record_event(
+                lane_id=lane["id"],
+                provider=lane["provider"],
+                instance=res.instance,
+                cmd=req.cmd,
+                cwd=str(req.workdir),
+                rc=res.rc,
+                started_epoch=job_t0,
+                ended_epoch=time.time(),
+                is_browser=is_browser,
+                stage_idx=idx,
+                wait_sec=wait_sec,
+                skipped=skipped,
+                source=source,
+                pinned=bool(pin_lane),
+            )
+            return res
+
+    dur = round(time.monotonic() - t_route, 2)
+    ledger.record_event(
+        lane_id="none",
+        provider="none",
+        instance="none",
+        cmd=req.cmd,
+        cwd=str(req.workdir),
+        rc=125,
+        started_epoch=t_start_wall,
+        ended_epoch=time.time(),
+        is_browser=is_browser,
+        stage_idx=None,
+        wait_sec=dur,
+        skipped=skipped,
+        source=source,
+        pinned=bool(pin_lane),
+    )
     return RunResult(
         rc=125,
         lane_id="none",
         provider="none",
         instance="none",
-        duration_sec=round(time.monotonic() - t_route, 2),
+        duration_sec=dur,
         stderr=f"[boxlane] no available lane could execute job ({last_reason})\n",
         reason=last_reason,
     )
@@ -279,22 +379,31 @@ def fleet_snapshot() -> dict[str, Any]:
                 "health": h_entry,
             })
 
-        tripped = any(s["health"].get("tripped") for s in inst_states)
+        tripped_states = [s for s in inst_states if s["health"].get("tripped")]
+        all_tripped = bool(inst_states) and all(s["health"].get("tripped") for s in inst_states)
+        partial_degraded = bool(tripped_states) and not all_tripped
+        partial_reason = ""
+        if partial_degraded:
+            degraded_names = ", ".join(str(s.get("instance") or "") for s in tripped_states)
+            degraded_msg = tripped_states[0]["health"].get("reason") or "circuit breaker tripped"
+            partial_reason = f"{len(tripped_states)}/{len(inst_states)} instances degraded ({degraded_names}: {degraded_msg})"
+
         ready_reason = ""
         if not lane.get("enabled", True):
             state = "disabled"
         elif not ok_cfg:
             state = "unconfigured"
             ready_reason = cfg_reason
-        elif tripped:
+        elif all_tripped:
             state = "degraded"
-            tripped_entry = next((s["health"] for s in inst_states if s["health"].get("tripped")), {})
+            tripped_entry = tripped_states[0]["health"]
             ready_reason = tripped_entry.get("reason") or "circuit breaker tripped"
         elif not budget.get("ok", True):
             state = "capped"
             ready_reason = str(budget.get("reason") or "budget cap reached")
         elif total_job_busy > 0 or total_browser_busy > 0:
             state = "busy"
+            ready_reason = partial_reason
         else:
             is_rdy, r_reason, _ = (
                 _call_check_ready(drv, lane, is_browser=False, uses_docker=False, cwd="", non_blocking=True)
@@ -306,6 +415,7 @@ def fleet_snapshot() -> dict[str, Any]:
                 ready_reason = r_reason
             else:
                 state = "ready"
+                ready_reason = partial_reason
 
         cred_key = f"{lane['provider']}-{lane['id']}"
         cred_summary = redacted_credentials_summary(cred_key) or redacted_credentials_summary(lane["provider"])

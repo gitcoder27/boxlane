@@ -234,3 +234,158 @@ def test_pull_base64_and_legacy_vps_migration(tmp_path: pathlib.Path):
     assert ledger.sum_usage("e2b", "est_usd", monthly=False)[0] == 12.5
     assert config.get_lane("e2b")["template"] == "vps-offload-base"
 
+
+def test_concurrent_same_cwd_slot_acquire_has_single_winner(tmp_path: pathlib.Path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    repo = tmp_path / "contended-repo"
+    repo.mkdir()
+    workers = 8
+
+    for round_idx in range(5):
+        barrier = threading.Barrier(workers)
+
+        def _worker(_i: int):
+            barrier.wait()
+            return slots.try_acquire_slot(
+                lane_id="race-lane",
+                provider="ssh",
+                instance="host-race",
+                is_browser=False,
+                job_slots=2,
+                browser_slots=1,
+                cwd=str(repo),
+                cmd=f"pytest round-{round_idx}",
+                prevent_same_cwd=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_worker, range(workers)))
+
+        winners = [lease for lease in results if lease is not None]
+        try:
+            assert len(winners) == 1
+        finally:
+            for lease in winners:
+                lease.release()
+
+
+def test_browser_multislot_same_cwd_rollback_and_ipv6_kill(tmp_path: pathlib.Path):
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_c = tmp_path / "repo-c"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    repo_c.mkdir()
+
+    # Non-exclusive browser_slots=2 acquires slot 1 then slot 2, and enforces prevent_same_cwd
+    b1 = slots.try_acquire_slot(
+        lane_id="multi-b", provider="local", instance="host", is_browser=True,
+        job_slots=2, browser_slots=2, exclusive_browser=False,
+        cwd=str(repo_a), cmd="playwright test a", prevent_same_cwd=True,
+    )
+    assert b1 is not None and b1.slot_num == 1
+
+    b_dup = slots.try_acquire_slot(
+        lane_id="multi-b", provider="local", instance="host", is_browser=True,
+        job_slots=2, browser_slots=2, exclusive_browser=False,
+        cwd=str(repo_a), cmd="playwright test a-dup", prevent_same_cwd=True,
+    )
+    assert b_dup is None
+
+    b2 = slots.try_acquire_slot(
+        lane_id="multi-b", provider="local", instance="host", is_browser=True,
+        job_slots=2, browser_slots=2, exclusive_browser=False,
+        cwd=str(repo_b), cmd="playwright test b", prevent_same_cwd=True,
+    )
+    assert b2 is not None and b2.slot_num == 2
+
+    b3 = slots.try_acquire_slot(
+        lane_id="multi-b", provider="local", instance="host", is_browser=True,
+        job_slots=2, browser_slots=2, exclusive_browser=False,
+        cwd=str(repo_c), cmd="playwright test c", prevent_same_cwd=True,
+    )
+    assert b3 is None
+
+    info = slots.inspect_instance_slots("multi-b", "host", job_slots=2, browser_slots=2)
+    assert info["browser_busy"] == 2
+    assert {j["slot_id"] for j in info["jobs"]} == {"multi-b:host:browser:1", "multi-b:host:browser:2"}
+    b1.release()
+    b2.release()
+
+    # Exclusive browser rollback must not leak [exclusive-browser] metadata into partially-acquired job slot 1
+    j1 = slots.try_acquire_slot(
+        lane_id="rb", provider="ssh", instance="host1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_a), cmd="pytest 1",
+    )
+    j2 = slots.try_acquire_slot(
+        lane_id="rb", provider="ssh", instance="host1", is_browser=False,
+        job_slots=2, browser_slots=1, cwd=str(repo_b), cmd="pytest 2",
+    )
+    assert j1 is not None and j2 is not None
+    j1.release()  # slot 1 is free, slot 2 is held -> exclusive browser acquires browser+slot1 then fails on slot2
+    try:
+        failed_b = slots.try_acquire_slot(
+            lane_id="rb", provider="ssh", instance="host1", is_browser=True,
+            job_slots=2, browser_slots=1, exclusive_browser=True,
+            cwd=str(repo_c), cmd="playwright test",
+        )
+        assert failed_b is None
+        slot1_text = pathlib.Path(slots.slot_lock_path("rb", "host1", "job", 1)).read_text(encoding="utf-8")
+        assert slots.EXCLUSIVE_TAG not in slot1_text
+    finally:
+        j2.release()
+
+    # IPv6 & host:port slot_id parsing in kill_slot_job
+    ok_v6, msg_v6 = slots.kill_slot_job("ssh-v6:2001:db8::1:job:1")
+    assert ok_v6 is False and msg_v6 == "slot is already free"
+    ok_hp, msg_hp = slots.kill_slot_job("ssh-hp:build.example.com:2222:browser:2")
+    assert ok_hp is False and msg_hp == "slot is already free"
+    for bad_id in ("bad", "a:b:c", ":inst:job:1", "lane::job:1"):
+        ok_bad, msg_bad = slots.kill_slot_job(bad_id)
+        assert ok_bad is False and msg_bad == "invalid slot_id format"
+
+
+def test_config_default_immutability_and_concurrent_writes(tmp_path: pathlib.Path):
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    import threading
+
+    # Empty lanes falls back to deepcopied DEFAULT_CONFIG without mutating global default
+    cfg_path = tmp_path / "empty-lanes.json"
+    cfg_path.write_text(json.dumps({"version": 1, "lanes": []}), encoding="utf-8")
+    loaded = config.load_config(cfg_path)
+    loaded["lanes"][0]["label"] = "MUTATED"
+    loaded["settings"]["custom_offload_patterns"].append("MUTATED")
+    assert config.DEFAULT_CONFIG["lanes"][0]["label"] == "Local Host"
+    assert config.DEFAULT_CONFIG["settings"]["custom_offload_patterns"] == []
+
+    # 8-thread concurrent upsert_lane + update_lane + save_credentials loses zero updates
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def _mutate(i: int) -> None:
+        barrier.wait()
+        lid = f"worker-{i}"
+        config.upsert_lane({"id": lid, "provider": "ssh", "host": f"10.0.0.{i + 1}", "max_timeout_sec": 600})
+        updated = config.update_lane(lid, {"max_timeout_sec": 700 + i})
+        assert updated is not None and updated["max_timeout_sec"] == 700 + i
+        security.save_credentials("shared-creds", {f"key_{i}": f"secret_{i}"})
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_mutate, range(workers)))
+
+    final_lanes = {l["id"]: l for l in config.load_config()["lanes"]}
+    for i in range(workers):
+        lid = f"worker-{i}"
+        assert lid in final_lanes
+        assert final_lanes[lid]["max_timeout_sec"] == 700 + i
+
+    creds = security.load_credentials("shared-creds")
+    for i in range(workers):
+        assert creds[f"key_{i}"] == f"secret_{i}"
+    cred_mode = stat.S_IMODE(os.stat(security._cred_path("shared-creds")).st_mode)
+    assert cred_mode == 0o600
+
+

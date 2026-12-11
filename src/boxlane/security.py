@@ -1,10 +1,12 @@
 """Security utilities: secret redaction, chmod 600 credential storage, and input sanitization."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pathlib
 import re
+import threading
 from typing import Any
 
 from boxlane.paths import credentials_dir, ensure_dirs
@@ -62,32 +64,53 @@ def save_credentials(provider: str, data: dict[str, Any]) -> pathlib.Path:
     """Atomically save provider credentials with mode 0600 inside ~/.config/boxlane/credentials/."""
     ensure_dirs()
     path = _cred_path(provider)
-    existing = load_credentials(provider)
-    merged = dict(existing)
-    for k, v in data.items():
-        if v is None:
-            merged.pop(k, None)
-        elif isinstance(v, str):
-            v = v.strip()
-            if v:
-                merged[k] = v
-            else:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        existing = load_credentials(provider)
+        merged = dict(existing)
+        for k, v in data.items():
+            if v is None:
                 merged.pop(k, None)
-        else:
-            merged[k] = v
+            elif isinstance(v, str):
+                v = v.strip()
+                if v:
+                    merged[k] = v
+                else:
+                    merged.pop(k, None)
+            else:
+                merged[k] = v
 
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, (json.dumps(merged, indent=2) + "\n").encode("utf-8"))
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(fd, (json.dumps(merged, indent=2) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return path
     finally:
-        os.close(fd)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-    return path
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lfd)
+        except OSError:
+            pass
 
 
 def load_credentials(provider: str) -> dict[str, Any]:
