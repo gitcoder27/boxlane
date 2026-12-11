@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pathlib
 import sys
+import threading
 import time
 from typing import Any
 
@@ -167,6 +168,7 @@ def dispatch(
     allow_local_fallback: bool = True,
     source: str = "router",
     verbose: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> RunResult:
     """Route a RunRequest through configured lanes in priority order with automatic failover cascade."""
     t_route = time.monotonic()
@@ -184,6 +186,16 @@ def dispatch(
         last_reason = f"lane '{pin_lane}' not found"
 
     for idx, lane in enumerate([] if pin_missing else lanes, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            return RunResult(
+                rc=130,
+                lane_id="none",
+                provider="none",
+                instance="none",
+                duration_sec=round(time.monotonic() - t_route, 2),
+                reason="cancelled by user",
+                skipped=list(skipped),
+            )
         why = lane_skip_reason(
             lane,
             is_browser=is_browser,
@@ -218,6 +230,16 @@ def dispatch(
         candidate = inst
 
         for _attempt in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                return RunResult(
+                    rc=130,
+                    lane_id="none",
+                    provider="none",
+                    instance="none",
+                    duration_sec=round(time.monotonic() - t_route, 2),
+                    reason="cancelled by user",
+                    skipped=list(skipped),
+                )
             wait_sec = round(time.monotonic() - t_route, 2)
             if verbose and not req.capture_output:
                 sys.stderr.write(f"[boxlane] lane #{idx} `{lane['id']}` ({lane['provider']}:{candidate}) ← {req.cmd[:100]}\n")
@@ -288,6 +310,7 @@ def dispatch(
                 source=source,
                 pinned=bool(pin_lane),
             )
+            res.skipped = list(skipped)
             return res
 
     dur = round(time.monotonic() - t_route, 2)
@@ -315,6 +338,7 @@ def dispatch(
         duration_sec=dur,
         stderr=f"[boxlane] no available lane could execute job ({last_reason})\n",
         reason=last_reason,
+        skipped=list(skipped),
     )
 
 

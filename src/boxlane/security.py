@@ -30,9 +30,16 @@ def safe_key(name: str) -> str:
     return cleaned or "default"
 
 
-def redact(text: str | None, max_len: int = 400, extra_secrets: list[str] | None = None) -> str:
+def redact(
+    text: str | None,
+    max_len: int = 400,
+    extra_secrets: list[str] | None = None,
+    strip: bool = True,
+) -> str:
     """Scrub tokens, API keys, auth headers, and URL credentials from untrusted strings."""
-    s = str(text or "").strip()
+    s = str(text or "")
+    if strip:
+        s = s.strip()
     if not s:
         return ""
     if extra_secrets:

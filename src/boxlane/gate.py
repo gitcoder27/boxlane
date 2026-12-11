@@ -272,7 +272,12 @@ def _matches_any_pattern(text: str, patterns: list[str]) -> str | None:
     return None
 
 
-def explain_rewrite(cmd: str) -> dict[str, Any]:
+def explain_rewrite(
+    cmd: str,
+    *,
+    custom_rules: tuple[list[str], list[str]] | dict[str, Any] | None = None,
+    boxlane_cmd: str | None = None,
+) -> dict[str, Any]:
     """Analyze a shell command and return decision, rewritten command, and step-by-step rule trace."""
     stripped = (cmd or "").strip()
     steps: list[str] = []
@@ -340,8 +345,16 @@ def explain_rewrite(cmd: str) -> dict[str, Any]:
     if sink:
         steps.append(f"Preserved trailing log sink outside remote wrap: {sink.strip()}")
 
-    custom_offload, custom_local = _custom_rule_lists()
-    bl = boxlane_bin()
+    if custom_rules is None:
+        custom_offload, custom_local = _custom_rule_lists()
+    elif isinstance(custom_rules, dict):
+        custom_offload = [str(p).strip() for p in (custom_rules.get("custom_offload_patterns") or []) if str(p).strip()]
+        custom_local = [str(p).strip() for p in (custom_rules.get("custom_local_patterns") or []) if str(p).strip()]
+    else:
+        raw_offload, raw_local = custom_rules
+        custom_offload = [str(p).strip() for p in (raw_offload or []) if str(p).strip()]
+        custom_local = [str(p).strip() for p in (raw_local or []) if str(p).strip()]
+    bl = boxlane_cmd.strip() if isinstance(boxlane_cmd, str) and boxlane_cmd.strip() else boxlane_bin()
     segs, matched_browser, matched_test = _analyze_segments(core)
     uses_docker = ledger.detect_workload_flags(core)[1] or any(ledger.DOCKER_EXEC_RE.search(s) for s in segs)
 
@@ -695,9 +708,9 @@ def preview_hook_diff(harness_id: str, base_home: pathlib.Path | None = None) ->
     }
 
 
-def ecosystem_guides() -> list[dict[str, str]]:
+def ecosystem_guides(boxlane_cmd: str | None = None) -> list[dict[str, str]]:
     """Manual integration snippets for additional AI coding editors and shells."""
-    bl = boxlane_bin()
+    bl = boxlane_cmd.strip() if isinstance(boxlane_cmd, str) and boxlane_cmd.strip() else boxlane_bin()
     return [
         {
             "id": "cursor",

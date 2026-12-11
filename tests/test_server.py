@@ -205,3 +205,399 @@ def test_remote_bind_auth_guard_and_demo_mode():
     finally:
         srv_demo.shutdown()
         srv_demo.server_close()
+
+
+def _stream_req(base: str, body: dict[str, Any], timeout: float = 15.0) -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        base + "/api/run/stream",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Boxlane-CSRF": "1"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return [json.loads(ln) for ln in r.read().decode("utf-8").splitlines() if ln.strip()]
+
+
+def test_demo_mode_isolates_host_dotfiles_config_and_binary_paths(tmp_path, monkeypatch):
+    import os
+    import pathlib
+    from boxlane import platform as bl_platform
+
+    fake_home = pathlib.Path(os.environ["HOME"])
+    (fake_home / ".claude").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".codex").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".claude" / "settings.json").write_text(
+        json.dumps({"env": {"TOP_SECRET": "SENTINEL_CLAUDE_SECRET_999"}}),
+        encoding="utf-8",
+    )
+    (fake_home / ".codex" / "hooks.json").write_text(
+        json.dumps({"token": "SENTINEL_CODEX_SECRET_999"}),
+        encoding="utf-8",
+    )
+    (fake_home / ".gemini" / "config" / "hooks.json").write_text(
+        json.dumps({"secret": "SENTINEL_GEMINI_SECRET_999"}),
+        encoding="utf-8",
+    )
+    config.update_settings({
+        "custom_offload_patterns": ["SENTINEL_HOST_OFFLOAD_CMD"],
+        "custom_local_patterns": ["pytest"],
+    })
+    monkeypatch.setattr(bl_platform, "find_executable", lambda name: f"/home/secretuser/.local/bin/{name}")
+
+    srv = create_server(host="127.0.0.1", port=0, quiet=True, demo=True)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for hid, key, sentinel in (
+            ("claude", "PreToolUse", "SENTINEL_CLAUDE_SECRET_999"),
+            ("codex", "PreToolUse", "SENTINEL_CODEX_SECRET_999"),
+            ("antigravity", "preToolUse", "SENTINEL_GEMINI_SECRET_999"),
+        ):
+            st, diff = _req(base, f"/api/hooks/diff?harness={hid}")
+            assert st == 200
+            raw = json.dumps(diff)
+            assert key in diff["after_json"]
+            assert sentinel not in raw
+            assert "/home/secretuser" not in raw
+
+        st_unk, _ = _req(base, "/api/hooks/diff?harness=unknown")
+        assert st_unk == 404
+
+        # Host routing.json custom_local_patterns=["pytest"] must NOT suppress demo offload,
+        # host custom_offload_patterns=["SENTINEL_HOST_OFFLOAD_CMD"] must NOT apply, and
+        # host binary path must NEVER leak.
+        st_p1, p1 = _req(base, "/api/hooks/preview?cmd=pytest+-q")
+        assert st_p1 == 200
+        assert p1["mode"] == "offload"
+        assert p1["rewritten"] == "boxlane run -- pytest -q"
+        assert "/home/secretuser" not in json.dumps(p1)
+
+        st_p2, p2 = _req(base, "/api/hooks/preview?cmd=SENTINEL_HOST_OFFLOAD_CMD+build")
+        assert st_p2 == 200
+        assert p2["action"] == "passthrough"
+        assert "SENTINEL_HOST_OFFLOAD_CMD" not in (p2.get("matched_rule") or "")
+
+        # Demo's own built-in custom offload rule (`nx run-many`) works
+        st_p3, p3 = _req(base, "/api/hooks/preview?cmd=nx+run-many")
+        assert st_p3 == 200 and p3["mode"] == "offload"
+        assert p3["rewritten"] == "boxlane run -- nx run-many"
+
+        # /api/hooks guides also never leak host binary paths
+        st_h, hooks_data = _req(base, "/api/hooks")
+        assert st_h == 200
+        assert "/home/secretuser" not in json.dumps(hooks_data)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_server: str, monkeypatch):
+    import os
+    import signal
+    import time
+    from boxlane import server as bl_server
+
+    # 1. Multi-line stdout preserves leading indentation & newlines while redacting secrets
+    events = _stream_req(
+        api_server,
+        {
+            "cmd": "printf '  a\\n    b --api-key=secret123\\nc\\n'",
+            "lane": "local",
+            "no_sync": True,
+        },
+    )
+    stdout_text = "".join(ev["text"] for ev in events if ev.get("type") == "chunk" and ev.get("stream") == "stdout")
+    assert stdout_text == "  a\n    b --api-key=[redacted]\nc\n"
+    assert any(ev.get("type") == "done" and ev.get("ok") is True for ev in events)
+
+    # 2. Local stream injects WORKER_CAP_ENV and BOXLANE_LOCAL_SLOT
+    for cap_k in bl_server.WORKER_CAP_ENV:
+        monkeypatch.delenv(cap_k, raising=False)
+    env_events = _stream_req(
+        api_server,
+        {
+            "cmd": 'printf "%s|%s|%s|%s" "$VITEST_MAX_WORKERS" "$PLAYWRIGHT_WORKERS" "$GOMAXPROCS" "$BOXLANE_LOCAL_SLOT"',
+            "lane": "local",
+            "no_sync": True,
+        },
+    )
+    env_out = "".join(ev["text"] for ev in env_events if ev.get("type") == "chunk" and ev.get("stream") == "stdout")
+    assert env_out == "1|1|2|job:1"
+
+    # 3. Local stream holds a real flock slot visible in /api/fleet, blocks excess slot-busy runs, and supports /api/run/cancel
+    st_patch, _ = _req(api_server, "/api/lanes/local", method="PATCH", body={"job_slots": 1})
+    assert st_patch == 200
+
+    holder_events: list[dict[str, Any]] = []
+    holder_err: list[BaseException] = []
+
+    def _run_holder():
+        try:
+            holder_events.extend(
+                _stream_req(
+                    api_server,
+                    {"run_id": "local-slot-holder", "cmd": "echo running; sleep 10", "lane": "local", "no_sync": True},
+                    timeout=15.0,
+                )
+            )
+        except BaseException as exc:
+            holder_err.append(exc)
+
+    t_holder = threading.Thread(target=_run_holder, daemon=True)
+    t_holder.start()
+    try:
+        saw_active = False
+        for _ in range(40):
+            st_f, fleet = _req(api_server, "/api/fleet")
+            assert st_f == 200
+            if any(j.get("lane_id") == "local" and j.get("origin_id") == "playground" for j in fleet["active_jobs"]):
+                saw_active = True
+                break
+            time.sleep(0.05)
+        assert saw_active, "local stream run must hold a real flock visible in /api/fleet active_jobs"
+
+        # Second run while the single local slot is held must NOT execute unbounded
+        busy_events = _stream_req(
+            api_server,
+            {"cmd": "echo should-not-run-unbounded", "lane": "local", "no_sync": True},
+            timeout=10.0,
+        )
+        busy_out = "".join(ev.get("text", "") for ev in busy_events if ev.get("type") == "chunk" and ev.get("stream") == "stdout")
+        assert "should-not-run-unbounded" not in busy_out
+        busy_done = next(ev for ev in busy_events if ev.get("type") == "done")
+        assert busy_done["ok"] is False and busy_done["rc"] == 125
+
+        # Cancel in-flight local run -> 200 OK and slot released
+        st_c, cancel_res = _req(api_server, "/api/run/cancel", method="POST", body={"run_id": "local-slot-holder"})
+        assert st_c == 200 and cancel_res["ok"] is True
+    finally:
+        t_holder.join(timeout=6.0)
+
+    assert not holder_err
+    holder_done = next(ev for ev in holder_events if ev.get("type") == "done")
+    assert holder_done["ok"] is False and "cancelled" in holder_done["reason"].lower()
+
+    st_f2, fleet_after = _req(api_server, "/api/fleet")
+    assert st_f2 == 200 and fleet_after["active_jobs"] == []
+
+    # 3b. TOCTOU race: if try_acquire_slot returns None after simulate_route picked local, must NOT run unbounded
+    from boxlane import slots as bl_slots
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bl_slots, "try_acquire_slot", lambda **kw: None)
+        race_events = _stream_req(
+            api_server,
+            {"cmd": "echo race-should-not-run", "lane": "local", "no_sync": True},
+            timeout=10.0,
+        )
+    race_out = "".join(ev.get("text", "") for ev in race_events if ev.get("type") == "chunk" and ev.get("stream") == "stdout")
+    assert "race-should-not-run" not in race_out
+    race_done = next(ev for ev in race_events if ev.get("type") == "done")
+    assert race_done["ok"] is False and race_done["rc"] == 125
+
+    # 4. Timeout escalates from SIGTERM -> SIGKILL when child ignores SIGTERM
+    monkeypatch.setattr(bl_server, "_MIN_STREAM_TIMEOUT_SEC", 1)
+    monkeypatch.setattr(bl_server, "_KILL_GRACE_SEC", 0.25)
+    sent_signals: list[int] = []
+    real_killpg = os.killpg
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        sent_signals.append(sig)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    t0 = time.monotonic()
+    to_events = _stream_req(
+        api_server,
+        {"cmd": "trap '' TERM; echo trapped; sleep 30", "lane": "local", "timeout_sec": 1, "no_sync": True},
+        timeout=10.0,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 6.0
+    to_done = next(ev for ev in to_events if ev.get("type") == "done")
+    assert to_done["ok"] is False and to_done["rc"] == 124
+    assert signal.SIGTERM in sent_signals
+    assert signal.SIGKILL in sent_signals
+    assert sent_signals.index(signal.SIGTERM) < sent_signals.index(signal.SIGKILL)
+
+
+def test_remote_stream_failover_skipped_and_cancel_in_flight(api_server: str, monkeypatch):
+    from boxlane import health
+    from boxlane.providers import get_driver
+    from boxlane.providers.base import RunResult
+
+    # Add an SSH lane ahead of local
+    st_add, _ = _req(
+        api_server,
+        "/api/lanes",
+        method="POST",
+        body={"provider": "ssh", "config": {"id": "ssh-primary", "host": "10.0.0.10", "supports_docker": True}},
+    )
+    assert st_add == 201
+    ssh_drv = get_driver("ssh")
+    assert ssh_drv is not None
+
+    # 1. Remote failover emits real res.skipped hops from router.dispatch()
+    monkeypatch.setattr(ssh_drv, "check_ready", lambda lane, **kw: (True, "ready", "10.0.0.10"))
+    monkeypatch.setattr(
+        ssh_drv,
+        "run",
+        lambda lane, req, instance=None: RunResult(
+            rc=health.EXIT_INFRA_UNAVAILABLE,
+            lane_id=lane["id"],
+            provider="ssh",
+            instance="10.0.0.10",
+            duration_sec=0.05,
+            infra_error=True,
+            reason="ssh connection refused",
+        ),
+    )
+    failover_events = _stream_req(api_server, {"cmd": "echo real-failover-ok", "no_sync": True})
+    done_ev = next(ev for ev in failover_events if ev.get("type") == "done")
+    assert done_ev["ok"] is True
+    assert done_ev["lane_id"] == "local"
+    assert any(s.get("lane_id") == "ssh-primary" and "ssh connection refused" in s.get("reason", "") for s in done_ev["skipped"])
+
+    # 2. POST /api/run/cancel terminates an in-flight remote streaming run with 200 OK (not 404)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_remote_run(lane, req, instance=None):
+        entered.set()
+        release.wait(timeout=8.0)
+        return RunResult(rc=0, lane_id=lane["id"], provider="ssh", instance="10.0.0.10", duration_sec=0.1, stdout="late")
+
+    monkeypatch.setattr(ssh_drv, "run", _blocking_remote_run)
+    remote_events: list[dict[str, Any]] = []
+    remote_err: list[BaseException] = []
+
+    def _run_remote():
+        try:
+            remote_events.extend(
+                _stream_req(
+                    api_server,
+                    {"run_id": "remote-cancel-1", "cmd": "echo slow-remote", "lane": "ssh-primary", "no_sync": True},
+                    timeout=10.0,
+                )
+            )
+        except BaseException as exc:
+            remote_err.append(exc)
+
+    t_rem = threading.Thread(target=_run_remote, daemon=True)
+    t_rem.start()
+    try:
+        assert entered.wait(timeout=3.0), "remote driver did not start"
+        st_c, cancel_data = _req(api_server, "/api/run/cancel", method="POST", body={"run_id": "remote-cancel-1"})
+        assert st_c == 200 and cancel_data["ok"] is True
+        t_rem.join(timeout=4.0)
+        assert not t_rem.is_alive(), "remote stream did not exit promptly after cancel"
+    finally:
+        release.set()
+        t_rem.join(timeout=2.0)
+
+    assert not remote_err
+    rem_done = next(ev for ev in remote_events if ev.get("type") == "done")
+    assert rem_done["ok"] is False and rem_done["rc"] == 130 and "cancelled" in rem_done["reason"].lower()
+
+
+def test_edit_mode_test_draft_reuses_saved_credentials_without_deleting(api_server: str, monkeypatch):
+    from boxlane import paths, security
+    from boxlane.providers import get_driver
+
+    st_add, _ = _req(
+        api_server,
+        "/api/lanes",
+        method="POST",
+        body={
+            "provider": "e2b",
+            "config": {"id": "e2b-edit", "label": "E2B Edit"},
+            "credentials": {"api_key": "e2b_saved_secret_987654321"},
+        },
+    )
+    assert st_add == 201
+
+    e2b_drv = get_driver("e2b")
+    assert e2b_drv is not None
+    seen_keys: list[str] = []
+
+    def _fake_test(lane: dict[str, Any]) -> tuple[bool, str]:
+        creds = security.load_credentials(f"e2b-{lane['id']}") or security.load_credentials("e2b")
+        key = str(creds.get("api_key") or "")
+        seen_keys.append(key)
+        if not key:
+            return False, "missing api_key"
+        return True, f"verified {lane.get('label', '')}"
+
+    monkeypatch.setattr(e2b_drv, "test_connection", _fake_test)
+
+    # Edit mode with empty credentials reuses saved per-lane key without modifying or deleting it
+    st_td, td = _req(
+        api_server,
+        "/api/lanes/test-draft",
+        method="POST",
+        body={
+            "provider": "e2b",
+            "lane_id": "e2b-edit",
+            "config": {"label": "E2B Renamed"},
+            "credentials": {},
+        },
+    )
+    assert st_td == 200 and td["ok"] is True
+    assert seen_keys[-1] == "e2b_saved_secret_987654321"
+    assert security.load_credentials("e2b-e2b-edit") == {"api_key": "e2b_saved_secret_987654321"}
+
+    # Explicit override during edit-mode draft test uses new key without mutating saved creds
+    st_td2, td2 = _req(
+        api_server,
+        "/api/lanes/test-draft",
+        method="POST",
+        body={
+            "provider": "e2b",
+            "lane_id": "e2b-edit",
+            "config": {"label": "E2B Renamed"},
+            "credentials": {"api_key": "e2b_new_override_key_1111"},
+        },
+    )
+    assert st_td2 == 200 and td2["ok"] is True
+    assert seen_keys[-1] == "e2b_new_override_key_1111"
+    assert security.load_credentials("e2b-e2b-edit") == {"api_key": "e2b_saved_secret_987654321"}
+
+    # Add mode (no lane_id) with empty credentials must NOT inherit e2b-edit's key
+    st_td3, td3 = _req(
+        api_server,
+        "/api/lanes/test-draft",
+        method="POST",
+        body={"provider": "e2b", "config": {"label": "Brand New"}, "credentials": {}},
+    )
+    assert st_td3 == 400 and td3["ok"] is False
+    assert seen_keys[-1] == ""
+
+    # Provider-level fallback (`load_credentials(provider)`) also works when per-lane cred file doesn't exist
+    security.save_credentials("daytona", {"api_key": "dtn_provider_level_987654"})
+    dt_drv = get_driver("daytona")
+    assert dt_drv is not None
+    seen_dt: list[str] = []
+
+    def _fake_dt_test(lane: dict[str, Any]) -> tuple[bool, str]:
+        c = security.load_credentials(f"daytona-{lane['id']}")
+        seen_dt.append(str(c.get("api_key") or ""))
+        return (bool(c.get("api_key")), "ok" if c.get("api_key") else "missing")
+
+    monkeypatch.setattr(dt_drv, "test_connection", _fake_dt_test)
+    st_dt, dt_res = _req(
+        api_server,
+        "/api/lanes/test-draft",
+        method="POST",
+        body={"provider": "daytona", "lane_id": "dt-edit", "config": {"label": "Daytona"}, "credentials": {}},
+    )
+    assert st_dt == 200 and dt_res["ok"] is True
+    assert seen_dt == ["dtn_provider_level_987654"]
+    assert security.load_credentials("daytona") == {"api_key": "dtn_provider_level_987654"}
+
+    # No temporary __draft_ credential or lock files left behind
+    leftovers = [p.name for p in paths.credentials_dir().iterdir() if "__draft_" in p.name]
+    assert leftovers == []
+

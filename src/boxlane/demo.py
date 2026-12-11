@@ -2,17 +2,24 @@
 from __future__ import annotations
 
 import copy
+import json
+import threading
 import time
 from typing import Any
 
-from boxlane import __version__, gate, ledger
+from boxlane import __version__, ledger
 from boxlane.providers import list_catalog
 
 
 class DemoSandbox:
     """Realistic 6-lane simulated Boxlane fleet safe for public online hosting."""
 
+    MAX_EVENTS = 200
+    MAX_LANES = 16
+    MAX_KILLED_SLOTS = 64
+
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.started_at = time.time()
         self.settings: dict[str, Any] = {
             "auto_offload_hooks": True,
@@ -189,7 +196,14 @@ class DemoSandbox:
             },
         ]
 
-    def simulate(self, *, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 300, pin_lane: str | None = None) -> dict[str, Any]:
+    def _simulate_unlocked(
+        self,
+        *,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        timeout_sec: int = 300,
+        pin_lane: str | None = None,
+    ) -> dict[str, Any]:
         skipped: list[dict[str, Any]] = []
         for idx, l in enumerate(self.lanes, start=1):
             if pin_lane and l["id"] != pin_lane:
@@ -216,6 +230,185 @@ class DemoSandbox:
                 "pinned": bool(pin_lane),
             }
         return {"selected_lane": None, "selected_stage": None, "provider": None, "instance": None, "skipped": skipped, "pinned": bool(pin_lane)}
+
+    def simulate(self, *, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 300, pin_lane: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            return self._simulate_unlocked(
+                is_browser=is_browser,
+                uses_docker=uses_docker,
+                timeout_sec=timeout_sec,
+                pin_lane=pin_lane,
+            )
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self.settings)
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            for k, v in patch.items():
+                if k == "auto_offload_hooks":
+                    self.settings[k] = bool(v)
+                elif k == "default_timeout_sec":
+                    try:
+                        self.settings[k] = max(30, min(7200, int(v)))
+                    except (TypeError, ValueError):
+                        pass
+                elif k in ("custom_offload_patterns", "custom_local_patterns"):
+                    if isinstance(v, list):
+                        self.settings[k] = [str(x).strip() for x in v if str(x).strip()][:50]
+                    elif isinstance(v, str):
+                        self.settings[k] = [x.strip() for x in v.splitlines() if x.strip()][:50]
+            return copy.deepcopy(self.settings)
+
+    def get_hooks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self.hooks)
+
+    def toggle_hook(self, harness_id: str, enable: bool) -> tuple[bool, str, list[dict[str, Any]]]:
+        hid = (harness_id or "").strip().lower()
+        with self._lock:
+            found = next((h for h in self.hooks if h["id"] == hid), None)
+            if not found:
+                return False, f"Unknown harness `{hid}`", []
+            found["installed"] = bool(enable)
+            msg = f"{'Installed' if enable else 'Removed'} demo hook for {found['name']}"
+            return True, msg, copy.deepcopy(self.hooks)
+
+    def preview_hook_diff(self, harness_id: str) -> dict[str, Any] | None:
+        """Return synthetic before/after JSON diff for a harness without touching host dotfiles."""
+        hid = (harness_id or "").strip().lower()
+        with self._lock:
+            h = next((item for item in self.hooks if item["id"] == hid), None)
+            if not h:
+                return None
+            installed = bool(h.get("installed"))
+            name = str(h["name"])
+            cfg_path = str(h["config_path"])
+
+        schema_map = {
+            "claude": "claude",
+            "codex": "codex",
+            "antigravity": "antigravity",
+            "opencode": "claude",
+        }
+        schema = schema_map.get(hid, "claude")
+        cmd = f"boxlane-gate --harness {schema}"
+        hook_key = "preToolUse" if schema == "antigravity" else "PreToolUse"
+        entry: dict[str, Any] = (
+            {"matcher": "run_command", "command": cmd}
+            if schema == "antigravity"
+            else {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}
+        )
+        base_before: dict[str, Any] = {}
+        if hid == "claude":
+            base_before = {"permissions": {"defaultMode": "default"}}
+        elif hid == "codex":
+            base_before = {"approval_policy": "on-request"}
+        before = copy.deepcopy(base_before)
+        if installed:
+            before["hooks"] = {hook_key: [copy.deepcopy(entry)]}
+        after = copy.deepcopy(base_before)
+        after["hooks"] = {hook_key: [copy.deepcopy(entry)]}
+        return {
+            "id": hid,
+            "name": name,
+            "config_path": cfg_path,
+            "installed": installed,
+            "entry": entry,
+            "before_json": json.dumps(before, indent=2),
+            "after_json": json.dumps(after, indent=2),
+        }
+
+    def export_config(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "version": 1,
+                "settings": copy.deepcopy(self.settings),
+                "lanes": [
+                    {k: copy.deepcopy(v) for k, v in l.items() if not k.startswith("_")}
+                    for l in self.lanes
+                ],
+            }
+
+    def upsert_lane(
+        self,
+        lane: dict[str, Any],
+        *,
+        position: int | None = None,
+        create_only: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        clean = {k: copy.deepcopy(v) for k, v in lane.items() if not k.startswith("_")}
+        lid = str(clean.get("id") or "")
+        with self._lock:
+            existing_idx = next((i for i, x in enumerate(self.lanes) if x["id"] == lid), None)
+            if existing_idx is not None:
+                if create_only:
+                    return 409, {"ok": False, "error": f"lane `{lid}` already exists; choose a unique ID or edit the existing lane"}
+                merged = {**self.lanes[existing_idx], **clean}
+                self.lanes[existing_idx] = merged
+                out = {k: copy.deepcopy(v) for k, v in merged.items() if not k.startswith("_")}
+                return 201, {"ok": True, "lane": out}
+            if len(self.lanes) >= self.MAX_LANES:
+                return 400, {"ok": False, "error": f"demo sandbox is limited to {self.MAX_LANES} lanes"}
+            if position is not None:
+                self.lanes.insert(max(0, min(len(self.lanes), int(position))), clean)
+            else:
+                loc_i = next((i for i, x in enumerate(self.lanes) if x["provider"] == "local"), len(self.lanes))
+                self.lanes.insert(loc_i, clean)
+            return 201, {"ok": True, "lane": copy.deepcopy(clean)}
+
+    def update_lane(self, lane_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            lane = next((l for l in self.lanes if l["id"] == lane_id), None)
+            if not lane:
+                return None
+            for k, v in patch.items():
+                if k not in ("credentials", "id") and not k.startswith("_"):
+                    lane[k] = copy.deepcopy(v)
+            return {k: copy.deepcopy(v) for k, v in lane.items() if not k.startswith("_")}
+
+    def delete_lane(self, lane_id: str) -> bool:
+        with self._lock:
+            before = len(self.lanes)
+            self.lanes = [l for l in self.lanes if l["id"] != lane_id]
+            return len(self.lanes) < before
+
+    def reorder_lanes(self, ids: list[str]) -> list[str]:
+        with self._lock:
+            by_id = {l["id"]: l for l in self.lanes}
+            new_ord: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for lid in ids:
+                if lid in by_id and lid not in seen:
+                    new_ord.append(by_id[lid])
+                    seen.add(lid)
+            for l in self.lanes:
+                if l["id"] not in seen:
+                    new_ord.append(l)
+            self.lanes = new_ord
+            return [l["id"] for l in self.lanes]
+
+    def kill_demo_slot(self, slot_id: str) -> None:
+        sid = (slot_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            if len(self.killed_demo_slots) < self.MAX_KILLED_SLOTS:
+                self.killed_demo_slots.add(sid)
+
+    def test_all_results(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "lane_id": l["id"],
+                    "provider": l["provider"],
+                    "ok": bool(l.get("enabled", True)),
+                    "latency_ms": l.get("_latency_ms", 55),
+                    "message": "Demo link healthy" if l.get("enabled", True) else "Disabled",
+                }
+                for l in self.lanes
+            ]
 
     def fleet_snapshot(self) -> dict[str, Any]:
         from boxlane.slots import summarize_command
@@ -277,150 +470,165 @@ class DemoSandbox:
             },
         ]
 
-        for idx, l in enumerate(self.lanes, start=1):
-            meta = meta_by_kind.get(l["provider"], {})
-            insts = l.get("_instances") or [l.get("box") or l["id"]]
-            j_per = int(l.get("job_slots", 2))
-            b_per = int(l.get("browser_slots", 1 if l.get("supports_browser", True) else 0))
-            lane_label = l.get("label") or meta.get("name") or l["id"]
-            inst_states = []
-            lane_jobs = []
-            j_busy_total = 0
-            b_busy_total = 0
+        with self._lock:
+            for idx, l in enumerate(self.lanes, start=1):
+                meta = meta_by_kind.get(l["provider"], {})
+                insts = l.get("_instances") or [l.get("box") or l["id"]]
+                j_per = int(l.get("job_slots", 2))
+                b_per = int(l.get("browser_slots", 1 if l.get("supports_browser", True) else 0))
+                lane_label = l.get("label") or meta.get("name") or l["id"]
+                inst_states = []
+                lane_jobs = []
+                j_busy_total = 0
+                b_busy_total = 0
 
-            for inst in insts:
-                jobs = []
-                jb = 0
-                bb = 0
-                if l.get("enabled", True):
-                    for spec in demo_running_specs:
-                        slot_id = f"{spec['lane_id']}:{spec['instance']}:{spec['kind']}:{spec['slot']}"
-                        if spec["lane_id"] == l["id"] and spec["instance"] == inst and slot_id not in self.killed_demo_slots:
-                            job_obj = {
-                                "lane_id": l["id"],
-                                "lane_label": lane_label,
-                                "stage": idx,
-                                "provider": l["provider"],
-                                "instance": inst,
-                                "kind": spec["kind"],
-                                "slot": spec["slot"],
-                                "pid": spec["pid"],
-                                "started_epoch": round(now - spec["elapsed"], 1),
-                                "cwd": spec["cwd"],
-                                "project": spec["project"],
-                                "worktree": spec["worktree"],
-                                "origin_id": spec["origin_id"],
-                                "origin_label": spec["origin_label"],
-                                "workload": spec["workload"],
-                                "cmd": spec["cmd"],
-                                "summary": summarize_command(spec["cmd"]),
-                                "skipped": spec["skipped"],
-                                "slot_id": slot_id,
-                            }
-                            jobs.append(job_obj)
-                            lane_jobs.append(job_obj)
-                            active_jobs.append(job_obj)
-                            if spec["kind"] == "browser":
-                                bb += 1
-                                jb += 1
-                            else:
-                                jb += 1
-                j_busy_total += jb
-                b_busy_total += bb
-                inst_states.append({
-                    "instance": inst,
-                    "browser_busy": bb,
-                    "browser_total": b_per,
-                    "job_busy": jb,
-                    "job_total": j_per,
-                    "any_busy": (jb > 0 or bb > 0),
-                    "jobs": jobs,
-                    "health": {"ok": True, "tripped": False},
+                for inst in insts:
+                    jobs = []
+                    jb = 0
+                    bb = 0
+                    if l.get("enabled", True):
+                        for spec in demo_running_specs:
+                            slot_id = f"{spec['lane_id']}:{spec['instance']}:{spec['kind']}:{spec['slot']}"
+                            if spec["lane_id"] == l["id"] and spec["instance"] == inst and slot_id not in self.killed_demo_slots:
+                                job_obj = {
+                                    "lane_id": l["id"],
+                                    "lane_label": lane_label,
+                                    "stage": idx,
+                                    "provider": l["provider"],
+                                    "instance": inst,
+                                    "kind": spec["kind"],
+                                    "slot": spec["slot"],
+                                    "pid": spec["pid"],
+                                    "started_epoch": round(now - spec["elapsed"], 1),
+                                    "cwd": spec["cwd"],
+                                    "project": spec["project"],
+                                    "worktree": spec["worktree"],
+                                    "origin_id": spec["origin_id"],
+                                    "origin_label": spec["origin_label"],
+                                    "workload": spec["workload"],
+                                    "cmd": spec["cmd"],
+                                    "summary": summarize_command(spec["cmd"]),
+                                    "skipped": copy.deepcopy(spec["skipped"]),
+                                    "slot_id": slot_id,
+                                }
+                                jobs.append(job_obj)
+                                lane_jobs.append(job_obj)
+                                active_jobs.append(job_obj)
+                                if spec["kind"] == "browser":
+                                    bb += 1
+                                    jb += 1
+                                else:
+                                    jb += 1
+                    j_busy_total += jb
+                    b_busy_total += bb
+                    inst_states.append({
+                        "instance": inst,
+                        "browser_busy": bb,
+                        "browser_total": b_per,
+                        "job_busy": jb,
+                        "job_total": j_per,
+                        "any_busy": (jb > 0 or bb > 0),
+                        "jobs": jobs,
+                        "health": {"ok": True, "tripped": False},
+                    })
+                state = "disabled" if not l.get("enabled", True) else ("busy" if (j_busy_total > 0 or b_busy_total > 0) else "ready")
+                clean_cfg = {k: copy.deepcopy(v) for k, v in l.items() if not k.startswith("_")}
+                creds = {}
+                if l["provider"] == "ssh":
+                    creds = {"host": {"set": True, "value": l.get("host", "build.acme.dev")}, "user": {"set": True, "value": l.get("user", "runner")}}
+                elif l["provider"] != "local":
+                    creds = {"api_key": {"set": True, "preview": f"{l['provider'][:3]}_••••demo"}}
+                lane_cards.append({
+                    "stage": idx,
+                    "id": l["id"],
+                    "provider": l["provider"],
+                    "label": lane_label,
+                    "enabled": bool(l.get("enabled", True)),
+                    "state": state,
+                    "ready_reason": "",
+                    "configured": True,
+                    "config_reason": "Demo sandbox ready",
+                    "specs": l.get("_specs") or meta.get("specs", ""),
+                    "pricing": meta.get("pricing", ""),
+                    "category": meta.get("category", "cloud-vm"),
+                    "supports_docker": bool(l.get("supports_docker", False)),
+                    "supports_browser": bool(l.get("supports_browser", True)),
+                    "supports_provision": bool(meta.get("supports_provision", False)),
+                    "supports_pause": bool(meta.get("supports_pause", False)),
+                    "supports_prune": bool(meta.get("supports_prune", False)),
+                    "max_timeout_sec": int(l.get("max_timeout_sec", 600)),
+                    "slots": {
+                        "job_busy": j_busy_total,
+                        "job_total": j_per * len(insts),
+                        "browser_busy": b_busy_total,
+                        "browser_total": b_per * len(insts),
+                    },
+                    "budget": copy.deepcopy(l.get("_budget") or {"ok": True, "label": "Unmetered", "used": None, "cap": None, "unit": "", "pct": None}),
+                    "instances": inst_states,
+                    "active_jobs": lane_jobs,
+                    "credentials": creds,
+                    "config": clean_cfg,
                 })
-            state = "disabled" if not l.get("enabled", True) else ("busy" if (j_busy_total > 0 or b_busy_total > 0) else "ready")
-            clean_cfg = {k: v for k, v in l.items() if not k.startswith("_")}
-            creds = {}
-            if l["provider"] == "ssh":
-                creds = {"host": {"set": True, "value": l.get("host", "build.acme.dev")}, "user": {"set": True, "value": l.get("user", "runner")}}
-            elif l["provider"] != "local":
-                creds = {"api_key": {"set": True, "preview": f"{l['provider'][:3]}_••••demo"}}
-            lane_cards.append({
-                "stage": idx,
-                "id": l["id"],
-                "provider": l["provider"],
-                "label": lane_label,
-                "enabled": bool(l.get("enabled", True)),
-                "state": state,
-                "ready_reason": "",
-                "configured": True,
-                "config_reason": "Demo sandbox ready",
-                "specs": l.get("_specs") or meta.get("specs", ""),
-                "pricing": meta.get("pricing", ""),
-                "category": meta.get("category", "cloud-vm"),
-                "supports_docker": bool(l.get("supports_docker", False)),
-                "supports_browser": bool(l.get("supports_browser", True)),
-                "supports_provision": bool(meta.get("supports_provision", False)),
-                "supports_pause": bool(meta.get("supports_pause", False)),
-                "supports_prune": bool(meta.get("supports_prune", False)),
-                "max_timeout_sec": int(l.get("max_timeout_sec", 600)),
-                "slots": {
-                    "job_busy": j_busy_total,
-                    "job_total": j_per * len(insts),
-                    "browser_busy": b_busy_total,
-                    "browser_total": b_per * len(insts),
-                },
-                "budget": l.get("_budget") or {"ok": True, "label": "Unmetered", "used": None, "cap": None, "unit": "", "pct": None},
-                "instances": inst_states,
-                "active_jobs": lane_jobs,
-                "credentials": creds,
-                "config": clean_cfg,
-            })
 
-        metered = []
-        usd_used = 0.0
-        usd_cap = 0.0
-        for lc in lane_cards:
-            b = lc["budget"]
-            if b.get("cap") is not None:
-                metered.append({
-                    "lane_id": lc["id"], "label": lc["label"], "provider": lc["provider"],
-                    "used": b["used"], "cap": b["cap"], "unit": b["unit"], "pct": b["pct"], "text": b["label"], "ok": b["ok"],
+            metered = []
+            usd_used = 0.0
+            usd_cap = 0.0
+            for lc in lane_cards:
+                b = lc["budget"]
+                if b.get("cap") is not None:
+                    metered.append({
+                        "lane_id": lc["id"], "label": lc["label"], "provider": lc["provider"],
+                        "used": b["used"], "cap": b["cap"], "unit": b["unit"], "pct": b["pct"], "text": b["label"], "ok": b["ok"],
+                    })
+                    if b["unit"] == "USD":
+                        usd_used += float(b["used"] or 0.0)
+                        usd_cap += float(b["cap"] or 0.0)
+
+            origin_map = {
+                "claude-hook": ("claude", "Claude Code"),
+                "codex-hook": ("codex", "Codex CLI"),
+                "antigravity-hook": ("antigravity", "Antigravity"),
+                "demo-playground": ("playground", "Playground"),
+            }
+            recent_events = []
+            for e in self.events[:6]:
+                oid, olabel = origin_map.get(str(e.get("source") or ""), ("cli", "Local CLI"))
+                recent_events.append({
+                    "ts": e["ts"],
+                    "ok": bool(e["ok"]),
+                    "rc": int(e["rc"]),
+                    "duration_sec": float(e["duration_sec"]),
+                    "lane_id": e["lane_id"],
+                    "provider": e["provider"],
+                    "instance": e["instance"],
+                    "workload": e["workload"],
+                    "project": e["project"],
+                    "worktree": "",
+                    "origin_id": oid,
+                    "origin_label": olabel,
+                    "summary": summarize_command(e["cmd"]),
+                    "cmd": e["cmd"],
+                    "cwd": e["cwd"],
+                    "skipped": copy.deepcopy(e.get("skipped") or []),
+                    "pinned": bool(e.get("pinned", False)),
+                    "source": e.get("source") or "",
                 })
-                if b["unit"] == "USD":
-                    usd_used += float(b["used"] or 0.0)
-                    usd_cap += float(b["cap"] or 0.0)
-
-        origin_map = {
-            "claude-hook": ("claude", "Claude Code"),
-            "codex-hook": ("codex", "Codex CLI"),
-            "antigravity-hook": ("antigravity", "Antigravity"),
-            "demo-playground": ("playground", "Playground"),
-        }
-        recent_events = []
-        for e in self.events[:6]:
-            oid, olabel = origin_map.get(str(e.get("source") or ""), ("cli", "Local CLI"))
-            recent_events.append({
-                "ts": e["ts"],
-                "ok": bool(e["ok"]),
-                "rc": int(e["rc"]),
-                "duration_sec": float(e["duration_sec"]),
-                "lane_id": e["lane_id"],
-                "provider": e["provider"],
-                "instance": e["instance"],
-                "workload": e["workload"],
-                "project": e["project"],
-                "worktree": "",
-                "origin_id": oid,
-                "origin_label": olabel,
-                "summary": summarize_command(e["cmd"]),
-                "cmd": e["cmd"],
-                "cwd": e["cwd"],
-                "skipped": e.get("skipped") or [],
-                "pinned": bool(e.get("pinned", False)),
-                "source": e.get("source") or "",
-            })
-        cloud_runs = sum(1 for e in self.events if e["provider"] != "local")
-        cpu_saved = sum(float(e["duration_sec"]) for e in self.events if e["provider"] != "local")
+            cloud_runs = sum(1 for e in self.events if e["provider"] != "local")
+            cpu_saved = sum(float(e["duration_sec"]) for e in self.events if e["provider"] != "local")
+            window_runs = len(self.events)
+            ok_runs = sum(1 for e in self.events if e["ok"])
+            settings_snap = copy.deepcopy(self.settings)
+            hooks_summary = [
+                {"id": h["id"], "name": h["name"], "detected": bool(h.get("detected")), "installed": bool(h.get("installed"))}
+                for h in self.hooks
+            ]
+            scenarios = {
+                "job": self._simulate_unlocked(is_browser=False, uses_docker=False, timeout_sec=300),
+                "browser": self._simulate_unlocked(is_browser=True, uses_docker=False, timeout_sec=300),
+                "docker": self._simulate_unlocked(is_browser=False, uses_docker=True, timeout_sec=300),
+                "long": self._simulate_unlocked(is_browser=False, uses_docker=False, timeout_sec=720),
+                "xlong": self._simulate_unlocked(is_browser=False, uses_docker=False, timeout_sec=1000),
+            }
 
         return {
             "version": __version__,
@@ -438,29 +646,20 @@ class DemoSandbox:
                 "mem_used_pct": 33.1,
                 "psi": {"avg10": 0.0, "avg60": 0.1, "avg300": 0.2},
             },
-            "settings": copy.deepcopy(self.settings),
+            "settings": settings_snap,
             "lanes": lane_cards,
             "active_jobs": active_jobs,
             "recent_events": recent_events,
             "recent_stats": {
-                "window_runs": len(self.events),
+                "window_runs": window_runs,
                 "cloud_runs": cloud_runs,
-                "local_runs": len(self.events) - cloud_runs,
-                "offload_pct": round(100.0 * cloud_runs / len(self.events), 1) if self.events else None,
+                "local_runs": window_runs - cloud_runs,
+                "offload_pct": round(100.0 * cloud_runs / window_runs, 1) if window_runs else None,
                 "cpu_saved_sec": round(cpu_saved, 1),
-                "ok_runs": sum(1 for e in self.events if e["ok"]),
+                "ok_runs": ok_runs,
             },
-            "hooks_summary": [
-                {"id": h["id"], "name": h["name"], "detected": bool(h.get("detected")), "installed": bool(h.get("installed"))}
-                for h in self.hooks
-            ],
-            "scenarios": {
-                "job": self.simulate(is_browser=False, uses_docker=False, timeout_sec=300),
-                "browser": self.simulate(is_browser=True, uses_docker=False, timeout_sec=300),
-                "docker": self.simulate(is_browser=False, uses_docker=True, timeout_sec=300),
-                "long": self.simulate(is_browser=False, uses_docker=False, timeout_sec=720),
-                "xlong": self.simulate(is_browser=False, uses_docker=False, timeout_sec=1000),
-            },
+            "hooks_summary": hooks_summary,
+            "scenarios": scenarios,
             "budgets": {"items": metered, "usd_used": round(usd_used, 2), "usd_cap": round(usd_cap, 2)},
             "catalog": catalog,
         }
@@ -479,8 +678,10 @@ class DemoSandbox:
     ) -> dict[str, Any]:
         cutoff = time.time() - range_sec
         q_low = (q or "").strip().lower()
+        with self._lock:
+            events_snapshot = [copy.deepcopy(e) for e in self.events]
         evs = []
-        for e in self.events:
+        for e in events_snapshot:
             if e["ts"] < cutoff:
                 continue
             if provider and e["provider"] != provider:
@@ -544,11 +745,23 @@ class DemoSandbox:
         }
 
     def run_simulated(self, cmd: str, *, pin_lane: str | None = None, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 60) -> dict[str, Any]:
-        wl = ledger.classify_workload(cmd, is_browser=is_browser)
-        sim = self.simulate(is_browser=is_browser or wl == "browser", uses_docker=uses_docker or wl == "docker", timeout_sec=timeout_sec, pin_lane=pin_lane)
-        lid = sim["selected_lane"] or "local"
-        prov = sim["provider"] or "local"
-        inst = sim["instance"] or "host"
+        det_b, det_d = ledger.detect_workload_flags(cmd, is_browser=is_browser, uses_docker=uses_docker)
+        wl = ledger.classify_workload(cmd, is_browser=det_b)
+        now = time.time()
+        with self._lock:
+            sim = self._simulate_unlocked(is_browser=det_b, uses_docker=det_d, timeout_sec=timeout_sec, pin_lane=pin_lane)
+            lid = sim["selected_lane"] or "local"
+            prov = sim["provider"] or "local"
+            inst = sim["instance"] or "host"
+            self.events.insert(0, {
+                "v": 1, "ts": round(now, 2), "started": round(now - 0.42, 2), "ended": round(now, 2),
+                "duration_sec": 0.42, "wait_sec": 0.04, "lane_id": lid, "provider": prov, "instance": inst,
+                "slot": 1, "stage_idx": sim["selected_stage"], "workload": wl, "rc": 0, "ok": True,
+                "cwd": "/workspace/demo-repo", "project": "demo-repo", "cmd": cmd[:280],
+                "skipped": copy.deepcopy(sim["skipped"]), "pinned": bool(pin_lane), "source": "demo-playground",
+            })
+            if len(self.events) > self.MAX_EVENTS:
+                del self.events[self.MAX_EVENTS :]
         stdout = (
             f"\x1b[32m[demo]\x1b[0m Simulated execution on \x1b[1m{lid}\x1b[0m ({prov}:{inst})\n"
             f"$ {cmd}\n"
@@ -556,14 +769,6 @@ class DemoSandbox:
             f"4 vCPU · 8.0 GiB RAM · warm cache hit\n"
             f"\x1b[32m✓ Completed cleanly in interactive demo sandbox (0 host commands executed)\x1b[0m\n"
         )
-        now = time.time()
-        self.events.insert(0, {
-            "v": 1, "ts": round(now, 2), "started": round(now - 0.42, 2), "ended": round(now, 2),
-            "duration_sec": 0.42, "wait_sec": 0.04, "lane_id": lid, "provider": prov, "instance": inst,
-            "slot": 1, "stage_idx": sim["selected_stage"], "workload": wl, "rc": 0, "ok": True,
-            "cwd": "/workspace/demo-repo", "project": "demo-repo", "cmd": cmd[:280],
-            "skipped": sim["skipped"], "pinned": bool(pin_lane), "source": "demo-playground",
-        })
         return {
             "ok": True, "rc": 0, "lane_id": lid, "provider": prov, "instance": inst,
             "duration_sec": 0.42, "stdout": stdout, "stderr": "", "reason": "",

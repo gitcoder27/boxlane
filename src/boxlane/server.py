@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import hmac
 import importlib.util
+import inspect
 import json
 import mimetypes
 import os
@@ -25,15 +26,52 @@ from boxlane import __version__, config, gate, health, ledger, paths, platform a
 from boxlane.demo import DemoSandbox
 from boxlane.providers import get_driver, list_catalog
 from boxlane.providers.base import RunRequest
-from boxlane.security import delete_credentials, redact, safe_key, save_credentials
+from boxlane.providers.local import WORKER_CAP_ENV
+from boxlane.security import delete_credentials, load_credentials, redact, safe_key, save_credentials
 
 WEB_DIR = pathlib.Path(__file__).resolve().parent / "web"
 MAX_BODY_BYTES = 1 << 20
 AUTH_COOKIE_NAME = "boxlane_session"
+_MIN_STREAM_TIMEOUT_SEC = 5
+_KILL_GRACE_SEC = 1.0
 
-# Track live streaming playground subprocesses for instant cancellation
+# Track live streaming playground runs for instant cancellation
 _LIVE_RUNS: dict[str, dict[str, Any]] = {}
 _LIVE_RUNS_LOCK = threading.Lock()
+
+
+def _escalate_kill(proc: subprocess.Popen[Any], grace_sec: float = _KILL_GRACE_SEC) -> None:
+    """Wait briefly after SIGTERM and escalate to SIGKILL if the process group is still alive."""
+    try:
+        proc.wait(timeout=grace_sec)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], grace_sec: float = _KILL_GRACE_SEC) -> None:
+    """Send SIGTERM to a subprocess group, escalating to SIGKILL after `grace_sec`."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    _escalate_kill(proc, grace_sec=grace_sec)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -349,8 +387,9 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         run_id = str(body.get("run_id") or uuid.uuid4().hex[:12])
         is_browser = bool(body.get("browser", False))
         uses_docker = bool(body.get("docker", False))
-        timeout_sec = max(5, min(1800, int(body.get("timeout_sec", 120))))
+        timeout_sec = max(_MIN_STREAM_TIMEOUT_SEC, min(1800, int(body.get("timeout_sec", 120))))
         pin_lane = (str(body.get("lane") or "").strip()) or None
+        allow_local_fallback = bool(body.get("allow_local_fallback", True))
         no_sync = bool(body.get("no_sync", False))
         install_mode = str(body.get("install_mode") or ("never" if no_sync else "auto"))
         if install_mode not in ("auto", "always", "never"):
@@ -366,189 +405,387 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
+        emit_lock = threading.Lock()
+
         def emit(obj: dict[str, Any]) -> None:
             try:
                 line = json.dumps(obj, separators=(",", ":")) + "\n"
-                self.wfile.write(line.encode("utf-8"))
-                self.wfile.flush()
+                with emit_lock:
+                    self.wfile.write(line.encode("utf-8"))
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        if self._demo:
-            emit({"type": "start", "run_id": run_id})
-            emit({"type": "phase", "phase": "routing", "label": "Selecting priority lane..."})
-            time.sleep(0.18)
-            res = self._demo.run_simulated(cmd, pin_lane=pin_lane, is_browser=is_browser, uses_docker=uses_docker, timeout_sec=timeout_sec)
-            emit({"type": "meta", "lane_id": res["lane_id"], "provider": res["provider"], "instance": res["instance"], "skipped": res["skipped"]})
-            emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace delta (skipped)" if no_sync else "Syncing workspace delta..."})
-            time.sleep(0.15)
-            emit({"type": "phase", "phase": "executing", "label": f"Executing on {res['lane_id']}..."})
-            for ln in res["stdout"].splitlines(keepends=True):
-                emit({"type": "chunk", "stream": "stdout", "text": ln})
-                time.sleep(0.06)
-            emit({"type": "phase", "phase": "done", "label": "Completed"})
-            emit({
-                "type": "done", "ok": res["ok"], "rc": res["rc"], "lane_id": res["lane_id"],
-                "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
-                "skipped": res["skipped"], "reason": res["reason"],
-            })
-            return
+        cancel_event = threading.Event()
+        with _LIVE_RUNS_LOCK:
+            _LIVE_RUNS[run_id] = {
+                "kind": "demo" if self._demo else "pending",
+                "cancel_event": cancel_event,
+                "cancelled": False,
+            }
 
-        workdir_str = str(body.get("cwd") or "").strip()
-        workdir = pathlib.Path(workdir_str).expanduser().resolve() if workdir_str else pathlib.Path.cwd().resolve()
-        if not workdir.is_dir():
-            emit({"type": "error", "message": f"directory not found: {workdir}"})
-            return
-
-        emit({"type": "start", "run_id": run_id})
-        emit({"type": "phase", "phase": "routing", "label": "Evaluating lane cascade..."})
-        cfg = config.load_config()
-        det_b, det_d = router.detect_flags(cmd, is_browser, uses_docker)
-        sim = router.simulate_route(
-            cfg["lanes"],
-            is_browser=det_b,
-            uses_docker=det_d,
-            timeout_sec=timeout_sec,
-            cwd=str(workdir),
-            pin_lane=pin_lane,
-            non_blocking=False,
-        )
-        emit({
-            "type": "meta",
-            "lane_id": sim["selected_lane"],
-            "provider": sim["provider"],
-            "instance": sim["instance"],
-            "skipped": sim["skipped"],
-        })
-
-        # Stream local lane execution line-by-line with live cancel support
-        if sim["selected_lane"] and sim["provider"] == "local":
-            lane = config.get_lane(sim["selected_lane"])
-            if lane:
-                t0 = time.monotonic()
-                started = time.time()
-                emit({"type": "phase", "phase": "executing", "label": f"Running on {lane['id']}..."})
-                env = os.environ.copy()
-                for kv in extra_env:
-                    k, v = kv.split("=", 1)
-                    env[k] = v
-                argv = bl_platform.low_priority_prefix(nice_level=10 if det_b else 15, idle_io=True) + ["bash", "-lc", cmd]
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=str(workdir),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                with _LIVE_RUNS_LOCK:
-                    _LIVE_RUNS[run_id] = {"proc": proc, "cancelled": False}
-                lock_out = threading.Lock()
-
-                def pump(pipe: Any, stream_name: str) -> None:
-                    if not pipe:
+        try:
+            if self._demo:
+                emit({"type": "start", "run_id": run_id})
+                emit({"type": "phase", "phase": "routing", "label": "Selecting priority lane..."})
+                if cancel_event.wait(0.18):
+                    emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                    emit({
+                        "type": "done", "ok": False, "rc": 130, "lane_id": "none",
+                        "provider": "none", "instance": "none", "duration_sec": 0.0,
+                        "skipped": [], "reason": "cancelled by user",
+                    })
+                    return
+                res = self._demo.run_simulated(cmd, pin_lane=pin_lane, is_browser=is_browser, uses_docker=uses_docker, timeout_sec=timeout_sec)
+                emit({"type": "meta", "lane_id": res["lane_id"], "provider": res["provider"], "instance": res["instance"], "skipped": res["skipped"]})
+                emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace delta (skipped)" if no_sync else "Syncing workspace delta..."})
+                if cancel_event.wait(0.15):
+                    emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                    emit({
+                        "type": "done", "ok": False, "rc": 130, "lane_id": res["lane_id"],
+                        "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
+                        "skipped": res["skipped"], "reason": "cancelled by user",
+                    })
+                    return
+                emit({"type": "phase", "phase": "executing", "label": f"Executing on {res['lane_id']}..."})
+                for ln in res["stdout"].splitlines(keepends=True):
+                    if cancel_event.is_set():
+                        emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                        emit({
+                            "type": "done", "ok": False, "rc": 130, "lane_id": res["lane_id"],
+                            "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
+                            "skipped": res["skipped"], "reason": "cancelled by user",
+                        })
                         return
-                    try:
-                        for chunk in iter(pipe.readline, ""):
-                            with lock_out:
-                                emit({"type": "chunk", "stream": stream_name, "text": redact(chunk, max_len=4000)})
-                    finally:
-                        try:
-                            pipe.close()
-                        except Exception:
-                            pass
-
-                t_out = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
-                t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
-                t_out.start()
-                t_err.start()
-                try:
-                    rc = int(proc.wait(timeout=timeout_sec))
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                    rc = 124
-                    emit({"type": "chunk", "stream": "stderr", "text": f"\n[boxlane] command timed out after {timeout_sec}s\n"})
-                finally:
-                    t_out.join(timeout=2.0)
-                    t_err.join(timeout=2.0)
-                    with _LIVE_RUNS_LOCK:
-                        entry = _LIVE_RUNS.pop(run_id, {})
-                dur = round(time.monotonic() - t0, 2)
-                cancelled = bool(entry.get("cancelled"))
-                ledger.record_event(
-                    lane_id=lane["id"],
-                    provider="local",
-                    instance="host",
-                    cmd=cmd,
-                    cwd=str(workdir),
-                    rc=rc,
-                    started_epoch=started,
-                    ended_epoch=time.time(),
-                    is_browser=det_b,
-                    stage_idx=sim["selected_stage"],
-                    wait_sec=0.0,
-                    skipped=sim["skipped"],
-                    source="ui-playground",
-                    pinned=bool(pin_lane),
-                )
-                emit({"type": "phase", "phase": "done", "label": "Cancelled" if cancelled else "Completed"})
+                    emit({"type": "chunk", "stream": "stdout", "text": ln})
+                    cancel_event.wait(0.06)
+                emit({"type": "phase", "phase": "done", "label": "Completed"})
                 emit({
-                    "type": "done",
-                    "ok": rc == 0 and not cancelled,
-                    "rc": rc,
-                    "lane_id": lane["id"],
-                    "provider": "local",
-                    "instance": "host",
-                    "duration_sec": dur,
-                    "skipped": sim["skipped"],
-                    "reason": "cancelled by user" if cancelled else "",
+                    "type": "done", "ok": res["ok"], "rc": res["rc"], "lane_id": res["lane_id"],
+                    "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
+                    "skipped": res["skipped"], "reason": res["reason"],
                 })
                 return
 
-        # Remote lanes: dispatch through router with phase announcements
-        if not no_sync:
-            emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace files..."})
-        emit({"type": "phase", "phase": "executing", "label": f"Executing on {sim['selected_lane'] or 'fleet'}..."})
-        req = RunRequest(
-            cmd=cmd,
-            workdir=workdir,
-            is_browser=is_browser,
-            uses_docker=uses_docker,
-            timeout_sec=timeout_sec,
-            install_mode=install_mode,
-            extra_env=extra_env,
-            pull_specs=pull_specs,
-            no_sync=no_sync,
-            capture_output=True,
-        )
-        res = router.dispatch(
-            req,
-            pin_lane=pin_lane,
-            allow_local_fallback=bool(body.get("allow_local_fallback", True)),
-            source="ui-playground",
-            verbose=False,
-        )
-        if res.stdout:
-            emit({"type": "chunk", "stream": "stdout", "text": redact(res.stdout, max_len=24000)})
-        if res.stderr:
-            emit({"type": "chunk", "stream": "stderr", "text": redact(res.stderr, max_len=12000)})
-        emit({"type": "phase", "phase": "done", "label": "Completed"})
-        emit({
-            "type": "done",
-            "ok": res.rc == 0,
-            "rc": res.rc,
-            "lane_id": res.lane_id,
-            "provider": res.provider,
-            "instance": res.instance,
-            "duration_sec": res.duration_sec,
-            "skipped": sim["skipped"],
-            "reason": redact(res.reason, max_len=300),
-        })
+            workdir_str = str(body.get("cwd") or "").strip()
+            workdir = pathlib.Path(workdir_str).expanduser().resolve() if workdir_str else pathlib.Path.cwd().resolve()
+            if not workdir.is_dir():
+                emit({"type": "error", "message": f"directory not found: {workdir}"})
+                return
+
+            emit({"type": "start", "run_id": run_id})
+            emit({"type": "phase", "phase": "routing", "label": "Evaluating lane cascade..."})
+            cfg = config.load_config()
+            det_b, det_d = router.detect_flags(cmd, is_browser, uses_docker)
+            sim = router.simulate_route(
+                cfg["lanes"],
+                is_browser=det_b,
+                uses_docker=det_d,
+                timeout_sec=timeout_sec,
+                cwd=str(workdir),
+                pin_lane=pin_lane,
+                non_blocking=False,
+            )
+            emit({
+                "type": "meta",
+                "lane_id": sim["selected_lane"],
+                "provider": sim["provider"],
+                "instance": sim["instance"],
+                "skipped": sim["skipped"],
+            })
+
+            if cancel_event.is_set():
+                emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                emit({
+                    "type": "done",
+                    "ok": False,
+                    "rc": 130,
+                    "lane_id": sim["selected_lane"] or "none",
+                    "provider": sim["provider"] or "none",
+                    "instance": sim["instance"] or "none",
+                    "duration_sec": 0.0,
+                    "skipped": sim["skipped"],
+                    "reason": "cancelled by user",
+                })
+                return
+
+            # Stream local lane execution line-by-line with real slot lease, worker caps, and live cancel support
+            if (
+                sim["selected_lane"]
+                and sim["provider"] == "local"
+                and (allow_local_fallback or pin_lane == sim["selected_lane"])
+            ):
+                lane = config.get_lane(sim["selected_lane"])
+                if lane:
+                    slots.set_dispatch_context(source="ui-playground", skipped=sim["skipped"])
+                    try:
+                        lease = slots.try_acquire_slot(
+                            lane_id=lane["id"],
+                            provider="local",
+                            instance="host",
+                            is_browser=det_b,
+                            job_slots=int(lane.get("job_slots", 2)),
+                            browser_slots=int(lane.get("browser_slots", 1)),
+                            exclusive_browser=False,
+                            cwd=str(workdir),
+                            cmd=cmd,
+                            prevent_same_cwd=False,
+                        )
+                    finally:
+                        slots.clear_dispatch_context()
+
+                    if lease is not None:
+                        t0 = time.monotonic()
+                        started = time.time()
+                        with lease:
+                            if cancel_event.is_set():
+                                emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                                emit({
+                                    "type": "done",
+                                    "ok": False,
+                                    "rc": 130,
+                                    "lane_id": lane["id"],
+                                    "provider": "local",
+                                    "instance": "host",
+                                    "duration_sec": round(time.monotonic() - t0, 2),
+                                    "skipped": sim["skipped"],
+                                    "reason": "cancelled by user",
+                                })
+                                return
+                            emit({"type": "phase", "phase": "executing", "label": f"Running on {lane['id']}..."})
+                            env = os.environ.copy()
+                            for k, v in WORKER_CAP_ENV.items():
+                                env.setdefault(k, v)
+                            for kv in extra_env:
+                                k, v = kv.split("=", 1)
+                                env[k] = v
+                            env["BOXLANE_LOCAL_SLOT"] = f"{'browser' if det_b else 'job'}:{lease.slot_num}"
+                            argv = bl_platform.low_priority_prefix(nice_level=10 if det_b else 15, idle_io=True) + ["bash", "-lc", cmd]
+                            proc = subprocess.Popen(
+                                argv,
+                                cwd=str(workdir),
+                                env=env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                bufsize=1,
+                                start_new_session=True,
+                            )
+
+                            def _cancel_local() -> None:
+                                cancel_event.set()
+                                if proc.poll() is None:
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGTERM)
+                                    except OSError:
+                                        try:
+                                            proc.terminate()
+                                        except OSError:
+                                            pass
+                                    threading.Thread(target=_escalate_kill, args=(proc, _KILL_GRACE_SEC), daemon=True).start()
+
+                            with _LIVE_RUNS_LOCK:
+                                entry = _LIVE_RUNS.get(run_id)
+                                already_cancelled = bool(entry and entry.get("cancelled")) or cancel_event.is_set()
+                                if entry is not None:
+                                    entry.update({
+                                        "kind": "local",
+                                        "proc": proc,
+                                        "lane_id": lane["id"],
+                                        "provider": "local",
+                                        "instance": "host",
+                                        "slot_id": f"{lane['id']}:host:{'browser' if det_b else 'job'}:{lease.slot_num}",
+                                        "cancel": _cancel_local,
+                                    })
+                            if already_cancelled:
+                                _cancel_local()
+
+                            def pump(pipe: Any, stream_name: str) -> None:
+                                if not pipe:
+                                    return
+                                try:
+                                    for chunk in iter(pipe.readline, ""):
+                                        emit({"type": "chunk", "stream": stream_name, "text": redact(chunk, max_len=4000, strip=False)})
+                                finally:
+                                    try:
+                                        pipe.close()
+                                    except Exception:
+                                        pass
+
+                            t_out = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
+                            t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
+                            t_out.start()
+                            t_err.start()
+                            try:
+                                rc = int(proc.wait(timeout=timeout_sec))
+                            except subprocess.TimeoutExpired:
+                                _terminate_process_group(proc, grace_sec=_KILL_GRACE_SEC)
+                                rc = 124
+                                emit({"type": "chunk", "stream": "stderr", "text": f"\n[boxlane] command timed out after {timeout_sec}s\n"})
+                            finally:
+                                t_out.join(timeout=2.0)
+                                t_err.join(timeout=2.0)
+
+                        dur = round(time.monotonic() - t0, 2)
+                        with _LIVE_RUNS_LOCK:
+                            cancelled = bool((_LIVE_RUNS.get(run_id) or {}).get("cancelled")) or cancel_event.is_set()
+                        ledger.record_event(
+                            lane_id=lane["id"],
+                            provider="local",
+                            instance="host",
+                            cmd=cmd,
+                            cwd=str(workdir),
+                            rc=rc,
+                            started_epoch=started,
+                            ended_epoch=time.time(),
+                            is_browser=det_b,
+                            stage_idx=sim["selected_stage"],
+                            wait_sec=0.0,
+                            skipped=sim["skipped"],
+                            source="ui-playground",
+                            pinned=bool(pin_lane),
+                        )
+                        emit({"type": "phase", "phase": "done", "label": "Cancelled" if cancelled else "Completed"})
+                        emit({
+                            "type": "done",
+                            "ok": rc == 0 and not cancelled,
+                            "rc": rc,
+                            "lane_id": lane["id"],
+                            "provider": "local",
+                            "instance": "host",
+                            "duration_sec": dur,
+                            "skipped": sim["skipped"],
+                            "reason": "cancelled by user" if cancelled else "",
+                        })
+                        return
+
+            # Remote lanes (or failover when local slot is busy): dispatch through router with cancel support
+            if not no_sync:
+                emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace files..."})
+            emit({"type": "phase", "phase": "executing", "label": f"Executing on {sim['selected_lane'] or 'fleet'}..."})
+            req = RunRequest(
+                cmd=cmd,
+                workdir=workdir,
+                is_browser=is_browser,
+                uses_docker=uses_docker,
+                timeout_sec=timeout_sec,
+                install_mode=install_mode,
+                extra_env=extra_env,
+                pull_specs=pull_specs,
+                no_sync=no_sync,
+                capture_output=True,
+            )
+            t0 = time.monotonic()
+            done_event = threading.Event()
+            wake_event = threading.Event()
+            dispatch_state: dict[str, Any] = {"res": None, "err": None}
+
+            def _run_remote() -> None:
+                try:
+                    dispatch_kwargs: dict[str, Any] = {
+                        "pin_lane": pin_lane,
+                        "allow_local_fallback": allow_local_fallback,
+                        "source": "ui-playground",
+                        "verbose": False,
+                    }
+                    try:
+                        sig = inspect.signature(router.dispatch)
+                        if "cancel_event" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            dispatch_kwargs["cancel_event"] = cancel_event
+                    except (TypeError, ValueError):
+                        pass
+                    dispatch_state["res"] = router.dispatch(req, **dispatch_kwargs)
+                except Exception as exc:
+                    dispatch_state["err"] = exc
+                finally:
+                    done_event.set()
+                    wake_event.set()
+
+            worker = threading.Thread(target=_run_remote, daemon=True)
+
+            def _cancel_remote() -> None:
+                cancel_event.set()
+                wake_event.set()
+
+            with _LIVE_RUNS_LOCK:
+                entry = _LIVE_RUNS.get(run_id)
+                already_cancelled = bool(entry and entry.get("cancelled")) or cancel_event.is_set()
+                if entry is not None:
+                    entry.update({
+                        "kind": "remote",
+                        "thread": worker,
+                        "lane_id": sim["selected_lane"],
+                        "provider": sim["provider"],
+                        "instance": sim["instance"],
+                        "cancel": _cancel_remote,
+                    })
+
+            if already_cancelled:
+                emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                emit({
+                    "type": "done",
+                    "ok": False,
+                    "rc": 130,
+                    "lane_id": sim["selected_lane"] or "none",
+                    "provider": sim["provider"] or "none",
+                    "instance": sim["instance"] or "none",
+                    "duration_sec": 0.0,
+                    "skipped": sim["skipped"],
+                    "reason": "cancelled by user",
+                })
+                return
+
+            worker.start()
+            wake_event.wait()
+            if cancel_event.is_set() and not done_event.is_set():
+                done_event.wait(timeout=0.25)
+
+            with _LIVE_RUNS_LOCK:
+                cancelled = bool((_LIVE_RUNS.get(run_id) or {}).get("cancelled")) or cancel_event.is_set()
+            res = dispatch_state["res"]
+            err = dispatch_state["err"]
+
+            if cancelled and res is None:
+                dur = round(time.monotonic() - t0, 2)
+                emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                emit({
+                    "type": "done",
+                    "ok": False,
+                    "rc": 130,
+                    "lane_id": sim["selected_lane"] or "none",
+                    "provider": sim["provider"] or "none",
+                    "instance": sim["instance"] or "none",
+                    "duration_sec": dur,
+                    "skipped": sim["skipped"],
+                    "reason": "cancelled by user",
+                })
+                return
+
+            if err is not None or res is None:
+                emit({"type": "error", "message": redact(str(err or "dispatch failed"), max_len=300)})
+                return
+
+            if res.stdout:
+                emit({"type": "chunk", "stream": "stdout", "text": redact(res.stdout, max_len=24000, strip=False)})
+            if res.stderr:
+                emit({"type": "chunk", "stream": "stderr", "text": redact(res.stderr, max_len=12000, strip=False)})
+            emit({"type": "phase", "phase": "done", "label": "Cancelled" if cancelled else "Completed"})
+            emit({
+                "type": "done",
+                "ok": res.rc == 0 and not cancelled,
+                "rc": 130 if (cancelled and res.rc == 0) else res.rc,
+                "lane_id": res.lane_id,
+                "provider": res.provider,
+                "instance": res.instance,
+                "duration_sec": res.duration_sec,
+                "skipped": res.skipped,
+                "reason": "cancelled by user" if cancelled else redact(res.reason, max_len=300),
+            })
+        finally:
+            with _LIVE_RUNS_LOCK:
+                _LIVE_RUNS.pop(run_id, None)
 
     # ---------- GET ----------
     def do_GET(self) -> None:
@@ -643,7 +880,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/config/export":
             if self._demo:
-                self._send_json({"version": 1, "settings": self._demo.settings, "lanes": [{k: v for k, v in l.items() if not k.startswith("_")} for l in self._demo.lanes]})
+                self._send_json(self._demo.export_config())
                 return
             self._send_json(config.sanitized_export())
             return
@@ -677,9 +914,9 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         if path == "/api/hooks":
             if self._demo:
                 self._send_json({
-                    "harnesses": self._demo.hooks,
-                    "guides": gate.ecosystem_guides(),
-                    "settings": self._demo.settings,
+                    "harnesses": self._demo.get_hooks(),
+                    "guides": gate.ecosystem_guides(boxlane_cmd="boxlane"),
+                    "settings": self._demo.get_settings(),
                 })
                 return
             cfg = config.load_config()
@@ -692,7 +929,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/hooks/diff":
             hid = (qs.get("harness", [""])[0] or "").strip().lower()
-            diff = gate.preview_hook_diff(hid)
+            diff = self._demo.preview_hook_diff(hid) if self._demo else gate.preview_hook_diff(hid)
             if not diff:
                 self._send_error_json(404, f"unknown harness `{hid}`")
                 return
@@ -701,7 +938,18 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/hooks/preview":
             cmd = (qs.get("cmd", [""])[0] or "").strip()
-            explained = gate.explain_rewrite(cmd)
+            if self._demo:
+                demo_settings = self._demo.get_settings()
+                explained = gate.explain_rewrite(
+                    cmd,
+                    custom_rules=(
+                        list(demo_settings.get("custom_offload_patterns") or []),
+                        list(demo_settings.get("custom_local_patterns") or []),
+                    ),
+                    boxlane_cmd="boxlane",
+                )
+            else:
+                explained = gate.explain_rewrite(cmd)
             if explained["mode"] == "offload":
                 if self._demo:
                     pred = self._demo.simulate(is_browser=explained["is_browser"], uses_docker=explained["uses_docker"], timeout_sec=300)
@@ -767,28 +1015,50 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 time.sleep(0.25)
                 self._send_json({"ok": True, "latency_ms": 64, "message": f"Demo connection verified for {drv.meta.name}"})
                 return
+            edit_lane_id = str(body.get("lane_id") or "").strip()
             lane = dict(drv.meta.default_lane)
+            saved_creds: dict[str, Any] = {}
+            if edit_lane_id:
+                existing_lane = config.get_lane(edit_lane_id)
+                if existing_lane and existing_lane.get("provider") == provider:
+                    lane.update(existing_lane)
+                if not existing_lane or existing_lane.get("provider") == provider:
+                    saved_creds = load_credentials(f"{provider}-{edit_lane_id}") or load_credentials(provider)
             lane_cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
             for k, v in lane_cfg.items():
                 if v is not None:
                     lane[k] = v
+            for list_field in ("vms", "sandboxes"):
+                if isinstance(lane.get(list_field), str):
+                    lane[list_field] = [x.strip() for x in lane[list_field].split(",") if x.strip()]
             lane["provider"] = provider
             lane["id"] = f"__draft_{uuid.uuid4().hex[:8]}"
             creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
             clean_creds = {k: v for k, v in creds.items() if v not in (None, "")}
+            merged_creds = {k: v for k, v in saved_creds.items() if v not in (None, "")}
+            merged_creds.update(clean_creds)
             for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
                 if non_sec in clean_creds:
                     val = clean_creds[non_sec]
                     lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
+                elif non_sec not in lane_cfg and non_sec in saved_creds and saved_creds[non_sec] not in (None, ""):
+                    val = saved_creds[non_sec]
+                    lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
             cred_key = f"{provider}-{lane['id']}"
             t0 = time.monotonic()
+            saved_temp = False
             try:
-                if clean_creds:
-                    save_credentials(cred_key, clean_creds)
+                if merged_creds:
+                    save_credentials(cred_key, merged_creds)
+                    saved_temp = True
                 ok, msg = drv.test_connection(lane)
             finally:
-                if clean_creds:
+                if saved_temp:
                     delete_credentials(cred_key)
+                    try:
+                        (paths.credentials_dir() / f".{safe_key(cred_key)}.json.lock").unlink(missing_ok=True)
+                    except OSError:
+                        pass
             lat_ms = int(round((time.monotonic() - t0) * 1000))
             self._send_json({"ok": ok, "latency_ms": lat_ms, "message": redact(msg, max_len=300)}, status=200 if ok else 400)
             return
@@ -814,20 +1084,12 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if self._demo:
                 lid = safe_key(str(lane.get("id") or provider))
                 lane["id"] = lid
-                existing_idx = next((i for i, x in enumerate(self._demo.lanes) if x["id"] == lid), None)
-                if existing_idx is not None:
-                    if body.get("create_only"):
-                        self._send_error_json(409, f"lane `{lid}` already exists; choose a unique ID or edit the existing lane")
-                        return
-                    self._demo.lanes[existing_idx] = {**self._demo.lanes[existing_idx], **lane}
-                else:
-                    pos = body.get("position")
-                    if pos is not None:
-                        self._demo.lanes.insert(max(0, min(len(self._demo.lanes), int(pos))), lane)
-                    else:
-                        loc_i = next((i for i, x in enumerate(self._demo.lanes) if x["provider"] == "local"), len(self._demo.lanes))
-                        self._demo.lanes.insert(loc_i, lane)
-                self._send_json({"ok": True, "lane": lane}, status=201)
+                st_code, payload = self._demo.upsert_lane(
+                    lane,
+                    position=body.get("position"),
+                    create_only=bool(body.get("create_only")),
+                )
+                self._send_json(payload, status=st_code)
                 return
 
             lid = safe_key(str(lane.get("id") or provider))
@@ -856,10 +1118,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "`ids` must be a list of lane IDs")
                 return
             if self._demo:
-                by_id = {l["id"]: l for l in self._demo.lanes}
-                new_ord = [by_id[i] for i in ids if i in by_id] + [l for l in self._demo.lanes if l["id"] not in set(ids)]
-                self._demo.lanes = new_ord
-                self._send_json({"ok": True, "lanes": [l["id"] for l in new_ord]})
+                ordered = self._demo.reorder_lanes(ids)
+                self._send_json({"ok": True, "lanes": ordered})
                 return
             lanes = config.reorder_lanes(ids)
             self._send_json({"ok": True, "lanes": [l["id"] for l in lanes]})
@@ -869,12 +1129,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             hid = str(body.get("harness") or "").strip().lower()
             enable = bool(body.get("enable", True))
             if self._demo:
-                found = next((h for h in self._demo.hooks if h["id"] == hid), None)
-                if not found:
-                    self._send_error_json(400, f"Unknown harness `{hid}`")
+                ok_h, msg_h, hooks_list = self._demo.toggle_hook(hid, enable)
+                if not ok_h:
+                    self._send_error_json(400, msg_h)
                     return
-                found["installed"] = enable
-                self._send_json({"ok": True, "message": f"{'Installed' if enable else 'Removed'} demo hook for {found['name']}", "harnesses": self._demo.hooks})
+                self._send_json({"ok": True, "message": msg_h, "harnesses": hooks_list})
                 return
             ok, msg = gate.install_hook(hid) if enable else gate.uninstall_hook(hid)
             self._send_json({"ok": ok, "message": msg, "harnesses": gate.detect_harnesses()}, status=200 if ok else 400)
@@ -886,21 +1145,36 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/run/cancel":
             run_id = str(body.get("run_id") or "").strip()
+            cancel_cb = None
+            proc = None
+            found = False
             with _LIVE_RUNS_LOCK:
                 entry = _LIVE_RUNS.get(run_id)
-                if entry:
+                if entry is not None:
+                    found = True
                     entry["cancelled"] = True
+                    ev = entry.get("cancel_event")
+                    if ev is not None:
+                        ev.set()
+                    cancel_cb = entry.get("cancel")
                     proc = entry.get("proc")
-                    if proc and proc.poll() is None:
+            if found:
+                if callable(cancel_cb):
+                    try:
+                        cancel_cb()
+                    except Exception:
+                        pass
+                elif proc and proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
                         try:
-                            os.killpg(proc.pid, signal.SIGTERM)
+                            proc.terminate()
                         except OSError:
-                            try:
-                                proc.terminate()
-                            except OSError:
-                                pass
-                    self._send_json({"ok": True, "message": f"Cancelled run {run_id}"})
-                    return
+                            pass
+                    threading.Thread(target=_escalate_kill, args=(proc, _KILL_GRACE_SEC), daemon=True).start()
+                self._send_json({"ok": True, "message": f"Cancelled run {run_id}"})
+                return
             self._send_json({"ok": False, "message": "No active cancellable run with that ID"}, status=404)
             return
 
@@ -965,10 +1239,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
             if action == "test_all":
                 if self._demo:
-                    results = [
-                        {"lane_id": l["id"], "provider": l["provider"], "ok": bool(l.get("enabled", True)), "latency_ms": l.get("_latency_ms", 55), "message": "Demo link healthy" if l.get("enabled", True) else "Disabled"}
-                        for l in self._demo.lanes
-                    ]
+                    results = self._demo.test_all_results()
                     self._send_json({"ok": True, "results": results, "message": f"Tested {len(results)} lanes"})
                     return
                 lanes = [l for l in config.load_config()["lanes"] if l.get("enabled", True)]
@@ -1033,8 +1304,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if action == "kill_slot":
                 slot_id = str(body.get("slot_id") or "").strip()
                 if self._demo:
-                    if slot_id:
-                        self._demo.killed_demo_slots.add(slot_id)
+                    self._demo.kill_demo_slot(slot_id)
                     self._send_json({"ok": True, "message": "Stopped simulated demo job"})
                     return
                 ok, msg = slots.kill_slot_job(slot_id)
@@ -1088,8 +1358,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/settings":
             if self._demo:
-                self._demo.settings.update(body)
-                self._send_json({"ok": True, "settings": self._demo.settings})
+                updated_demo = self._demo.update_settings(body)
+                self._send_json({"ok": True, "settings": updated_demo})
                 return
             updated_settings = config.update_settings(body)
             self._send_json({"ok": True, "settings": updated_settings})
@@ -1101,14 +1371,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         lane_id = urllib.parse.unquote(parsed.path[len("/api/lanes/") :]).strip("/")
 
         if self._demo:
-            lane = next((l for l in self._demo.lanes if l["id"] == lane_id), None)
-            if not lane:
+            updated_lane = self._demo.update_lane(lane_id, body)
+            if not updated_lane:
                 self._send_error_json(404, f"lane `{lane_id}` not found")
                 return
-            for k, v in body.items():
-                if k not in ("credentials", "id"):
-                    lane[k] = v
-            self._send_json({"ok": True, "lane": lane})
+            self._send_json({"ok": True, "lane": updated_lane})
             return
 
         existing = config.get_lane(lane_id)
@@ -1153,9 +1420,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         lane_id = urllib.parse.unquote(parsed.path[len("/api/lanes/") :]).strip("/")
 
         if self._demo:
-            before = len(self._demo.lanes)
-            self._demo.lanes = [l for l in self._demo.lanes if l["id"] != lane_id]
-            if len(self._demo.lanes) == before:
+            if not self._demo.delete_lane(lane_id):
                 self._send_error_json(404, f"lane `{lane_id}` not found")
                 return
             self._send_json({"ok": True, "deleted": lane_id})

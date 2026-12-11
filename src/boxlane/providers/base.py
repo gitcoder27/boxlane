@@ -97,6 +97,7 @@ class RunResult:
     infra_error: bool = False
     slot_busy: bool = False
     reason: str = ""
+    skipped: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 class ProviderDriver:

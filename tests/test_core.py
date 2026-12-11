@@ -389,3 +389,72 @@ def test_config_default_immutability_and_concurrent_writes(tmp_path: pathlib.Pat
     assert cred_mode == 0o600
 
 
+def test_redact_strip_false_preserves_multiline_whitespace():
+    raw = "  line1 --api-key=secret123\n    line2 Authorization: Bearer sk-1234567890abcdef\n"
+    preserved = security.redact(raw, max_len=4000, strip=False)
+    assert preserved.startswith("  line1 --api-key=[redacted]\n    line2 ")
+    assert preserved.endswith("\n")
+    assert "secret123" not in preserved
+    assert "sk-1234567890abcdef" not in preserved
+    assert security.redact("  a\nb\nc\n", strip=False) == "  a\nb\nc\n"
+    assert security.redact("  padded  ") == "padded"
+
+
+def test_demo_sandbox_thread_safety_bounds_and_hook_diff():
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    import threading
+    from boxlane.demo import DemoSandbox
+
+    sb = DemoSandbox()
+    assert isinstance(sb._lock, type(threading.Lock()))
+
+    # Synthetic hook diff reflects toggle state and never uses host binary paths
+    diff_c = sb.preview_hook_diff("claude")
+    assert diff_c is not None
+    assert diff_c["config_path"] == "~/.claude/settings.json"
+    assert diff_c["installed"] is True
+    assert "PreToolUse" in diff_c["after_json"]
+    assert "boxlane-gate --harness claude" in diff_c["after_json"]
+    assert json.loads(diff_c["before_json"])["hooks"]["PreToolUse"]
+
+    ok_t, _, _ = sb.toggle_hook("claude", False)
+    assert ok_t is True
+    diff_off = sb.preview_hook_diff("claude")
+    assert diff_off is not None and diff_off["installed"] is False
+    assert "hooks" not in json.loads(diff_off["before_json"])
+    assert "PreToolUse" in diff_off["after_json"]
+
+    diff_ag = sb.preview_hook_diff("antigravity")
+    assert diff_ag is not None and "preToolUse" in diff_ag["after_json"]
+    assert sb.preview_hook_diff("unknown-harness") is None
+
+    # Concurrent mutations stay thread-safe and enforce MAX_EVENTS (200) and MAX_LANES (16)
+    workers = 8
+
+    def _stress(worker_id: int) -> None:
+        for i in range(35):
+            sb.run_simulated(f"pytest worker-{worker_id}-{i}")
+            if i % 5 == 0:
+                sb.fleet_snapshot()
+                sb.history_summary(range_sec=3600)
+                sb.update_settings({"custom_offload_patterns": [f"pat-{worker_id}-{i}"]})
+                sb.upsert_lane({"id": f"extra-{worker_id}-{i}", "provider": "ssh", "host": "10.0.0.1"})
+                sb.kill_demo_slot(f"slot-{worker_id}-{i}")
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_stress, range(workers)))
+
+    assert len(sb.events) == DemoSandbox.MAX_EVENTS
+    assert len(sb.lanes) <= DemoSandbox.MAX_LANES
+    assert len(sb.lanes) == DemoSandbox.MAX_LANES
+    assert len(sb.killed_demo_slots) <= DemoSandbox.MAX_KILLED_SLOTS
+
+    # Adding a 17th distinct lane is rejected cleanly with 400
+    st_cap, payload_cap = sb.upsert_lane({"id": "overflow-lane-999", "provider": "ssh", "host": "10.0.0.9"})
+    assert st_cap == 400
+    assert payload_cap["ok"] is False
+    assert len(sb.lanes) == DemoSandbox.MAX_LANES
+
+
+
