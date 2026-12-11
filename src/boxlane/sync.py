@@ -134,6 +134,32 @@ def build_sync_tar_bytes(workdir: pathlib.Path, extra_includes: list[str] | None
     return buf.getvalue(), len(files)
 
 
+def build_sync_extract_cmd(remote_dir: str, *, tar_path: str | None = None) -> str:
+    """Build a POSIX shell command that extracts a sync tarball into `remote_dir`.
+
+    Always preserves `node_modules`, `.venv`, `.boxlane-node-hash`, and `.boxlane-py-hash`
+    across repeated syncs (falling back cleanly to `cp -a` if `rsync` is absent) and cleans
+    up temporary extraction directories (and `tar_path`, when provided).
+    """
+    clean_dir = remote_dir.rstrip("/") or "/"
+    dest_dir = clean_dir if clean_dir == "/" else f"{clean_dir}/"
+    q_dir = shlex.quote(clean_dir)
+    q_dest = shlex.quote(dest_dir)
+    if tar_path:
+        q_tar = shlex.quote(tar_path)
+        setup = f"_tmp=''; _tar={q_tar}; trap 'if [ -n \"$_tmp\" ]; then rm -rf \"$_tmp\"; fi; rm -f \"$_tar\"' EXIT"
+        tar_arg = '"$_tar"'
+    else:
+        setup = "_tmp=''; trap 'if [ -n \"$_tmp\" ]; then rm -rf \"$_tmp\"; fi' EXIT"
+        tar_arg = "-"
+    return (
+        f"( {setup}; _tmp=$(mktemp -d) && mkdir -p {q_dir} && tar -xzf {tar_arg} -C \"$_tmp\" && "
+        f"if command -v rsync >/dev/null 2>&1; then "
+        f"rsync -a --checksum --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_tmp/\" {q_dest}; "
+        f"else cp -a \"$_tmp/.\" {q_dest}; fi )"
+    )
+
+
 def build_remote_exec_script(
     remote_dir: str,
     user_cmd: str,

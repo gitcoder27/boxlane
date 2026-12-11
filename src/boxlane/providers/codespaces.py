@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
-import shutil
 import subprocess
 import time
 from typing import Any
@@ -180,6 +178,7 @@ class CodespacesProvider(ProviderDriver):
         cores = MACHINE_CORES.get(str(lane.get("machine") or "standardLinux32gb"), 4)
         slug = sync.slugify_project(req.workdir)
         remote_dir = f"/srv/offload/{slug}"
+        cs_name: str | None = None
 
         try:
             with lease:
@@ -191,10 +190,7 @@ class CodespacesProvider(ProviderDriver):
 
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
-                    )
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir)
                     sp = subprocess.run([gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-c", sync_cmd], input=tar_bytes, env=env, capture_output=True, timeout=140, check=False)
                     if sp.returncode != 0:
                         msg = (sp.stderr or sp.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
@@ -236,6 +232,15 @@ class CodespacesProvider(ProviderDriver):
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                     stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                 )
+        except subprocess.TimeoutExpired:
+            return RunResult(
+                rc=124,
+                lane_id=lane["id"],
+                provider="codespaces",
+                instance=cs_name or inst,
+                duration_sec=round(time.monotonic() - t0, 2),
+                reason="command timed out",
+            )
         except Exception as exc:
             health.record(f"codespaces:{lane['id']}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "codespaces", inst, round(time.monotonic() - t0, 2), infra_error=True, reason=str(exc))

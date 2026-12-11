@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import os
-import shlex
-import shutil
 import subprocess
 import time
+import uuid
 from typing import Any
 
 from boxlane import health, ledger, platform as bl_platform, slots, sync
@@ -157,7 +156,10 @@ class FreestyleProvider(ProviderDriver):
                 browser_slots=int(lane.get("browser_slots", 1)),
             )
             if not info["any_busy"]:
-                subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, timeout=45, check=False)
+                try:
+                    subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, timeout=45, check=False)
+                except Exception:
+                    pass
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
         t0 = time.monotonic()
@@ -191,14 +193,28 @@ class FreestyleProvider(ProviderDriver):
                     subprocess.run([fs, "vm", "start", vm], env=env, capture_output=True, timeout=60, check=False)
 
                 if not req.no_sync:
-                    import base64
-                    tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    b64 = base64.b64encode(tar_bytes).decode("ascii")
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && "
-                        f"printf '%s' {shlex.quote(b64)} | base64 -d | tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
-                    )
+                    tar_path, _, _ = sync.build_sync_tarball(req.workdir, extra_includes=req.extra_includes)
+                    remote_tar = f"/tmp/boxlane-sync-{os.getpid()}-{uuid.uuid4().hex[:8]}.tar.gz"
+                    try:
+                        wp = subprocess.run(
+                            [fs, "vm", "fs", "write", vm, remote_tar, tar_path],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=140,
+                            check=False,
+                        )
+                    finally:
+                        try:
+                            os.unlink(tar_path)
+                        except OSError:
+                            pass
+                    if wp.returncode != 0:
+                        msg = (wp.stderr or wp.stdout or f"exit {wp.returncode}").strip()[:200]
+                        health.record(f"freestyle:{lane['id']}:{vm}", False, msg)
+                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
+
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir, tar_path=remote_tar)
                     sp = subprocess.run([fs, "vm", "exec", vm, "--timeout-ms", "120000", "--", "bash", "-c", sync_cmd], env=env, capture_output=True, text=True, timeout=140, check=False)
                     if sp.returncode != 0:
                         msg = (sp.stderr or sp.stdout or f"exit {sp.returncode}").strip()[:200]
@@ -241,7 +257,7 @@ class FreestyleProvider(ProviderDriver):
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("freestyle", {"vm": vm, "duration_sec": dur, "vcpu_hrs": round((dur / 3600.0) * 4, 5), "gib_hrs": round((dur / 3600.0) * 8, 5), "rc": ep.returncode})
                 health.record(f"freestyle:{lane['id']}:{vm}", True)
-                result = RunResult(
+                return RunResult(
                     rc=int(ep.returncode),
                     lane_id=lane["id"],
                     provider="freestyle",
@@ -250,12 +266,21 @@ class FreestyleProvider(ProviderDriver):
                     stdout=ep.stdout or "" if req.capture_output else "",
                     stderr=ep.stderr or "" if req.capture_output else "",
                 )
-            self._pause_if_idle(lane, vm)
-            return result
+        except subprocess.TimeoutExpired:
+            return RunResult(
+                rc=124,
+                lane_id=lane["id"],
+                provider="freestyle",
+                instance=vm,
+                duration_sec=round(time.monotonic() - t0, 2),
+                reason="command timed out",
+            )
         except Exception as exc:
             health.record(f"freestyle:{lane['id']}:{vm}", False, str(exc))
-            self._pause_if_idle(lane, vm)
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
+        finally:
+            lease.release()
+            self._pause_if_idle(lane, vm)
 
     def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
         fs = _freestyle_bin()

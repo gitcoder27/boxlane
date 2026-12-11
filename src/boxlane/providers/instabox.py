@@ -4,8 +4,6 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import shlex
-import shutil
 import subprocess
 import threading
 import time
@@ -94,15 +92,15 @@ class InstaBoxProvider(ProviderDriver):
             return False, "box name not configured"
         return True, "CLI installed"
 
-    _info_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None, str]] = {}
-    _refreshing: set[tuple[str, str]] = set()
+    _info_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None, str]] = {}
+    _refreshing: set[tuple[str, str, str]] = set()
     _cache_lock = threading.Lock()
 
-    def _fetch_info_sync(self, lane: dict[str, Any], cache_key: tuple[str, str]) -> tuple[dict[str, Any] | None, str]:
+    def _fetch_info_sync(self, lane: dict[str, Any], cache_key: tuple[str, str, str]) -> tuple[dict[str, Any] | None, str]:
         ib = _instabox_bin()
         if not ib:
             return None, "instabox CLI missing"
-        box = cache_key[0]
+        box = cache_key[1]
         now = time.monotonic()
         try:
             p = subprocess.run(
@@ -128,7 +126,7 @@ class InstaBoxProvider(ProviderDriver):
                 self._info_cache[cache_key] = (now, None, err)
             return None, err
 
-    def _trigger_bg_refresh(self, lane: dict[str, Any], cache_key: tuple[str, str]) -> None:
+    def _trigger_bg_refresh(self, lane: dict[str, Any], cache_key: tuple[str, str, str]) -> None:
         with self._cache_lock:
             if cache_key in self._refreshing:
                 return
@@ -156,7 +154,7 @@ class InstaBoxProvider(ProviderDriver):
             return None, "instabox CLI missing"
         box = self.instances(lane)[0]
         cfg_dir = str(lane.get("config_dir") or "")
-        cache_key = (box, cfg_dir)
+        cache_key = (str(lane.get("id") or ""), box, cfg_dir)
         now = time.monotonic()
         with self._cache_lock:
             cached = self._info_cache.get(cache_key)
@@ -271,10 +269,7 @@ class InstaBoxProvider(ProviderDriver):
             with lease:
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
-                    )
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir)
                     sp = subprocess.run(
                         [ib, "exec", box, "--stdin", "--timeout", "120", "--", "bash", "-c", sync_cmd],
                         input=tar_bytes,
@@ -331,6 +326,15 @@ class InstaBoxProvider(ProviderDriver):
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                     stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                 )
+        except subprocess.TimeoutExpired:
+            return RunResult(
+                rc=124,
+                lane_id=lane["id"],
+                provider="instabox",
+                instance=box,
+                duration_sec=round(time.monotonic() - t0, 2),
+                reason="command timed out",
+            )
         except Exception as exc:
             health.record(f"instabox:{lane['id']}:{box}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))

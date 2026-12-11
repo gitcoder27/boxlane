@@ -4,10 +4,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shlex
+import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 from boxlane import health, ledger, slots, sync
@@ -16,6 +19,23 @@ from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, Provi
 from boxlane.security import load_credentials
 
 MCP_URL = "https://mcp.box.simular.ai/mcp"
+_SYNC_B64_CHUNK_SIZE = 48 * 1024
+_RC_SENTINEL_RE = re.compile(r"(?:\r?\n)?__BOXLANE_RC__=(\d+)(?:\r?\n)?")
+
+
+def _extract_sentinel_rc(text: str) -> tuple[int | None, str]:
+    matches = list(_RC_SENTINEL_RE.finditer(text))
+    if not matches:
+        return None, text
+    m = matches[-1]
+    rc = int(m.group(1))
+    before = text[: m.start()]
+    after = text[m.end() :]
+    if before and after and not before.endswith("\n") and not after.startswith("\n"):
+        cleaned = before + "\n" + after
+    else:
+        cleaned = before + after
+    return rc, cleaned
 
 
 def _mcp_call(api_key: str, tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> tuple[bool, dict[str, Any] | str]:
@@ -173,7 +193,10 @@ class SimularBoxProvider(ProviderDriver):
                 return
             info = slots.inspect_instance_slots(lane["id"], box, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
             if not info["any_busy"]:
-                _mcp_call(key, "box_hibernate", {"box": box}, timeout=30)
+                try:
+                    _mcp_call(key, "box_hibernate", {"box": box}, timeout=30)
+                except Exception:
+                    pass
 
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
         t0 = time.monotonic()
@@ -200,6 +223,7 @@ class SimularBoxProvider(ProviderDriver):
         remote_dir = f"/workspace/offload/{slug}"
         cph = float(lane.get("credits_per_hour", 200.0))
 
+        woke = False
         try:
             with lease:
                 with slots.lifecycle_lock(f"simular-{lane['id']}-{box}", timeout=60.0):
@@ -207,19 +231,39 @@ class SimularBoxProvider(ProviderDriver):
                     if not ok_wake:
                         health.record(f"simular:{lane['id']}:{box}", False, str(wake_res))
                         return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, reason=str(wake_res))
+                    woke = True
 
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
                     b64 = base64.b64encode(tar_bytes).decode("ascii")
+                    sync_tok = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                    remote_b64 = f"/tmp/boxlane-sync-{sync_tok}.b64"
+                    remote_tar = f"/tmp/boxlane-sync-{sync_tok}.tar.gz"
+                    chunks = [b64[i : i + _SYNC_B64_CHUNK_SIZE] for i in range(0, len(b64), _SYNC_B64_CHUNK_SIZE)] or [""]
+                    for idx, chunk in enumerate(chunks):
+                        redir = ">" if idx == 0 else ">>"
+                        write_cmd = f"printf '%s' {shlex.quote(chunk)} {redir} {shlex.quote(remote_b64)}"
+                        ok_c, c_res = _mcp_call(key, "shell", {"box": box, "command": write_cmd, "timeout_s": 60}, timeout=90)
+                        if not ok_c:
+                            if idx > 0:
+                                try:
+                                    _mcp_call(key, "shell", {"box": box, "command": f"rm -f {shlex.quote(remote_b64)} {shlex.quote(remote_tar)}", "timeout_s": 15}, timeout=20)
+                                except Exception:
+                                    pass
+                            msg = str(c_res)[:200]
+                            health.record(f"simular:{lane['id']}:{box}", False, msg)
+                            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
+                    extract_cmd = sync.build_sync_extract_cmd(remote_dir, tar_path=remote_tar)
                     sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && "
-                        f"printf '%s' {shlex.quote(b64)} | base64 -d | tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
+                        f"( _b64={shlex.quote(remote_b64)}; _tar={shlex.quote(remote_tar)}; "
+                        f"trap 'rm -f \"$_b64\" \"$_tar\"' EXIT; "
+                        f"base64 -d \"$_b64\" > \"$_tar\" && rm -f \"$_b64\" && {extract_cmd} )"
                     )
                     ok_s, s_res = _mcp_call(key, "shell", {"box": box, "command": sync_cmd, "timeout_s": 120}, timeout=140)
                     if not ok_s:
-                        health.record(f"simular:{lane['id']}:{box}", False, str(s_res))
-                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, reason=str(s_res))
+                        msg = str(s_res)[:200]
+                        health.record(f"simular:{lane['id']}:{box}", False, msg)
+                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
 
                 script = sync.build_remote_exec_script(
                     remote_dir,
@@ -229,15 +273,30 @@ class SimularBoxProvider(ProviderDriver):
                     extra_env=req.extra_env,
                     cache_root="/workspace/caches",
                 )
-                timeout_s = min(int(req.timeout_sec), 600)
-                ok_e, e_res = _mcp_call(key, "shell", {"box": box, "command": script, "timeout_s": timeout_s}, timeout=timeout_s + 30)
-                text_out = ""
+                eof_tok = f"__BOXLANE_SCRIPT_{uuid.uuid4().hex[:12]}__"
+                wrapped_script = (
+                    f"bash -s <<'{eof_tok}'\n"
+                    f"{script.rstrip(chr(10))}\n"
+                    f"{eof_tok}\n"
+                    f"_bl_rc=$?\n"
+                    f"printf '\\n__BOXLANE_RC__=%d\\n' \"$_bl_rc\"\n"
+                )
+                timeout_s = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200)))
+                ok_e, e_res = _mcp_call(key, "shell", {"box": box, "command": wrapped_script, "timeout_s": timeout_s}, timeout=timeout_s + 30)
+                if not ok_e:
+                    msg = str(e_res)[:200]
+                    health.record(f"simular:{lane['id']}:{box}", False, msg)
+                    return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
                 if isinstance(e_res, dict):
                     parts = [c.get("text", "") for c in e_res.get("content", []) if isinstance(c, dict)]
-                    text_out = "\n".join(parts)
+                    raw_out = "\n".join(parts)
                 else:
-                    text_out = str(e_res)
-                rc = 0 if ok_e else 1
+                    raw_out = str(e_res)
+                sentinel_rc, text_out = _extract_sentinel_rc(raw_out)
+                rc = 0 if sentinel_rc is None else sentinel_rc
+                if not req.capture_output and text_out:
+                    sys.stdout.write(text_out)
+                    sys.stdout.flush()
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
@@ -249,13 +308,14 @@ class SimularBoxProvider(ProviderDriver):
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": rc})
                 health.record(f"simular:{lane['id']}:{box}", True)
-                result = RunResult(rc=rc, lane_id=lane["id"], provider="simular", instance=box, duration_sec=dur, stdout=text_out if req.capture_output else "")
-            self._hibernate_if_idle(lane, box)
-            return result
+                return RunResult(rc=rc, lane_id=lane["id"], provider="simular", instance=box, duration_sec=dur, stdout=text_out if req.capture_output else "")
         except Exception as exc:
             health.record(f"simular:{lane['id']}:{box}", False, str(exc))
-            self._hibernate_if_idle(lane, box)
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, reason=str(exc))
+        finally:
+            lease.release()
+            if woke:
+                self._hibernate_if_idle(lane, box)
 
     def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
         key = self._api_key(lane)

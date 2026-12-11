@@ -1,10 +1,10 @@
 """Daytona persistent warm sandbox provider (fast start/stop, $85 cap, built-in snapshot builder)."""
 from __future__ import annotations
 
-import base64
 import os
-import shlex
+import sys
 import time
+import uuid
 from typing import Any
 
 from boxlane import health, ledger, slots, sync
@@ -136,11 +136,12 @@ class DaytonaProvider(ProviderDriver):
 
         slug = sync.slugify_project(req.workdir)
         remote_dir = f"/srv/offload/{slug}"
-        client = Daytona(DaytonaConfig(api_key=api_key))
-        api = getattr(client, "v0", client)
+        api = None
         sb = None
         try:
             with lease:
+                client = Daytona(DaytonaConfig(api_key=api_key))
+                api = getattr(client, "v0", client)
                 with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=90.0):
                     sbs = list(api.list())
                     sb = next((s for s in sbs if getattr(s, "name", None) == sb_name), None)
@@ -151,46 +152,67 @@ class DaytonaProvider(ProviderDriver):
 
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    b64 = base64.b64encode(tar_bytes).decode("ascii")
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && "
-                        f"printf '%s' {shlex.quote(b64)} | base64 -d | tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
-                    )
-                    sb.process.exec(sync_cmd, timeout=120)
+                    remote_tar = f"/tmp/boxlane-sync-{os.getpid()}-{uuid.uuid4().hex[:8]}.tar.gz"
+                    sb.fs.upload_file(tar_bytes, remote_tar)
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir, tar_path=remote_tar)
+                    sres = sb.process.exec(sync_cmd, timeout=120)
+                    sync_rc = int(getattr(sres, "exit_code", 0))
+                    if sync_rc != 0:
+                        msg = str(getattr(sres, "result", "") or f"sync exit {sync_rc}").strip()[:200]
+                        health.record(f"daytona:{lane['id']}:{sb_name}", False, msg)
+                        return RunResult(
+                            EXIT_INFRA_UNAVAILABLE,
+                            lane["id"],
+                            "daytona",
+                            sb_name,
+                            round(time.monotonic() - t0, 2),
+                            infra_error=True,
+                            stderr=msg,
+                            reason=msg,
+                        )
 
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
                 res = sb.process.exec(script, timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200))))
                 rc = int(getattr(res, "exit_code", 0))
+                out_text = str(getattr(res, "result", "") or "")
+                if not req.capture_output and out_text:
+                    sys.stdout.write(out_text)
+                    sys.stdout.flush()
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
-                    pres = sb.process.exec(pack_cmd, timeout=120)
-                    if int(getattr(pres, "exit_code", 1)) == 0:
-                        sync.unpack_pull_base64(str(getattr(pres, "result", "") or ""), req.workdir, specs)
+                    try:
+                        pres = sb.process.exec(pack_cmd, timeout=120)
+                        if int(getattr(pres, "exit_code", 1)) == 0:
+                            sync.unpack_pull_base64(str(getattr(pres, "result", "") or ""), req.workdir, specs)
+                    except Exception:
+                        pass
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("daytona", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
                 health.record(f"daytona:{lane['id']}:{sb_name}", True)
-                result = RunResult(
+                return RunResult(
                     rc=rc,
                     lane_id=lane["id"],
                     provider="daytona",
                     instance=sb_name,
                     duration_sec=dur,
-                    stdout=str(getattr(res, "result", "") or "") if req.capture_output else "",
+                    stdout=out_text if req.capture_output else "",
                 )
-            with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=30.0):
-                info = slots.inspect_instance_slots(lane["id"], sb_name, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
-                if not info["any_busy"] and sb is not None:
-                    try:
-                        api.stop(sb, timeout=45)
-                    except Exception:
-                        pass
-            return result
         except Exception as exc:
             health.record(f"daytona:{lane['id']}:{sb_name}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "daytona", sb_name, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
+        finally:
+            lease.release()
+            if api is not None and sb is not None:
+                with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=30.0) as locked:
+                    if locked:
+                        info = slots.inspect_instance_slots(lane["id"], sb_name, job_slots=int(lane.get("job_slots", 2)), browser_slots=int(lane.get("browser_slots", 1)))
+                        if not info["any_busy"]:
+                            try:
+                                api.stop(sb, timeout=45)
+                            except Exception:
+                                pass
 
     def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
         api_key = self._api_key(lane)

@@ -168,13 +168,7 @@ class SSHProvider(ProviderDriver):
                 # 1. Sync workspace tarball over SSH stdin
                 if not req.no_sync:
                     tar_bytes, _count = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && "
-                        f"_tmp=$(mktemp -d) && tar -xzf - -C \"$_tmp\" && "
-                        f"if command -v rsync >/dev/null 2>&1; then "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv --exclude .boxlane-node-hash --exclude .boxlane-py-hash \"$_tmp/\" {shlex.quote(remote_dir + '/')}; "
-                        f"else cp -a \"$_tmp/.\" {shlex.quote(remote_dir + '/')}; fi && rm -rf \"$_tmp\""
-                    )
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir)
                     sp = subprocess.run(
                         ssh_args + [target, sync_cmd],
                         input=tar_bytes,

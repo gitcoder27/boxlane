@@ -1,10 +1,10 @@
 """E2B Firecracker micro-VM provider (pause/resume pool, lifetime spend cap, built-in template builder)."""
 from __future__ import annotations
 
-import base64
 import os
-import shlex
+import sys
 import time
+import uuid
 from typing import Any
 
 from boxlane import health, ledger, slots, sync
@@ -13,6 +13,47 @@ from boxlane.providers.base import AuthField, ConfigField, ProviderDriver, Provi
 from boxlane.security import load_credentials
 
 EST_USD_PER_SEC = (4 * 0.0504 + 8 * 0.0162) / 3600.0
+
+
+def _list_sandboxes(sandbox_cls: Any, api_key: str) -> list[Any]:
+    query = None
+    try:
+        from e2b import SandboxQuery, SandboxState  # type: ignore
+
+        query = SandboxQuery(state=[SandboxState.RUNNING, SandboxState.PAUSED])
+    except Exception:
+        query = None
+    if query is not None:
+        try:
+            listed = sandbox_cls.list(query=query, api_key=api_key)
+        except TypeError:
+            listed = sandbox_cls.list(api_key=api_key)
+    else:
+        listed = sandbox_cls.list(api_key=api_key)
+    if hasattr(listed, "next_items"):
+        items: list[Any] = []
+        while True:
+            batch = listed.next_items()
+            if not batch:
+                break
+            items.extend(batch)
+            if not getattr(listed, "has_next", False):
+                break
+        return items
+    return list(listed)
+
+
+def _e2b_command_exit_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = []
+    for mod_name in ("e2b", "e2b.sandbox.commands.command_handle"):
+        try:
+            mod = __import__(mod_name, fromlist=["CommandExitException"])
+            cls = getattr(mod, "CommandExitException", None)
+            if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in types:
+                types.append(cls)
+        except Exception:
+            pass
+    return tuple(types)
 
 
 class E2BProvider(ProviderDriver):
@@ -146,27 +187,129 @@ class E2BProvider(ProviderDriver):
         sbx = None
         try:
             with lease:
-                sbx = Sandbox.create(template=tpl, api_key=api_key, timeout=timeout + 120, metadata={"boxlane_name": sb_name})
+                with slots.lifecycle_lock(f"e2b-{lane['id']}-{sb_name}", timeout=90.0):
+                    running_id: str | None = None
+                    paused_id: str | None = None
+                    try:
+                        for item in _list_sandboxes(Sandbox, api_key):
+                            meta = getattr(item, "metadata", None) or {}
+                            if meta.get("boxlane_name") != sb_name:
+                                continue
+                            sid = getattr(item, "sandbox_id", None)
+                            if not sid:
+                                continue
+                            state = str(getattr(item, "state", "") or "").lower()
+                            if "pause" in state:
+                                paused_id = paused_id or str(sid)
+                            else:
+                                running_id = running_id or str(sid)
+                    except Exception:
+                        pass
+
+                    existing_id = running_id or paused_id
+                    if existing_id:
+                        try:
+                            try:
+                                sbx = Sandbox.connect(existing_id, api_key=api_key, timeout=timeout + 120)
+                            except TypeError:
+                                sbx = Sandbox.connect(existing_id, api_key=api_key)
+                        except Exception:
+                            sbx = None
+                    if sbx is None:
+                        sbx = Sandbox.create(
+                            template=tpl,
+                            api_key=api_key,
+                            timeout=timeout + 120,
+                            metadata={"boxlane_name": sb_name},
+                        )
+                    elif hasattr(sbx, "set_timeout"):
+                        try:
+                            sbx.set_timeout(timeout + 120)
+                        except Exception:
+                            pass
+
                 if not req.no_sync:
                     tar_bytes, _ = sync.build_sync_tar_bytes(req.workdir, extra_includes=req.extra_includes)
-                    b64 = base64.b64encode(tar_bytes).decode("ascii")
-                    sync_cmd = (
-                        f"mkdir -p {shlex.quote(remote_dir)} && _t=$(mktemp -d) && "
-                        f"printf '%s' {shlex.quote(b64)} | base64 -d | tar -xzf - -C \"$_t\" && "
-                        f"rsync -a --delete --exclude node_modules --exclude .venv \"$_t/\" {shlex.quote(remote_dir + '/')} && rm -rf \"$_t\""
-                    )
-                    sbx.commands.run(sync_cmd, timeout=120)
+                    remote_tar = f"/tmp/boxlane-sync-{os.getpid()}-{uuid.uuid4().hex[:8]}.tar.gz"
+                    sbx.files.write(remote_tar, tar_bytes)
+                    sync_cmd = sync.build_sync_extract_cmd(remote_dir, tar_path=remote_tar)
+                    sres = sbx.commands.run(sync_cmd, timeout=120)
+                    sync_rc = int(getattr(sres, "exit_code", 0))
+                    if sync_rc != 0:
+                        msg = str(getattr(sres, "stderr", "") or getattr(sres, "stdout", "") or f"sync exit {sync_rc}").strip()[:200]
+                        health.record(f"e2b:{lane['id']}:{sb_name}", False, msg)
+                        return RunResult(
+                            EXIT_INFRA_UNAVAILABLE,
+                            lane["id"],
+                            "e2b",
+                            sb_name,
+                            round(time.monotonic() - t0, 2),
+                            infra_error=True,
+                            stderr=msg,
+                            reason=msg,
+                        )
 
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
-                res = sbx.commands.run(script, timeout=timeout)
-                rc = int(getattr(res, "exit_code", 0))
+                cmd_exit_types = _e2b_command_exit_types()
+                stdout_text = ""
+                stderr_text = ""
+                streamed_out = False
+                streamed_err = False
+                try:
+                    if not req.capture_output:
+                        def _on_stdout(data: Any) -> None:
+                            nonlocal streamed_out
+                            streamed_out = True
+                            text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+
+                        def _on_stderr(data: Any) -> None:
+                            nonlocal streamed_err
+                            streamed_err = True
+                            text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+                            sys.stderr.write(text)
+                            sys.stderr.flush()
+
+                        try:
+                            res = sbx.commands.run(script, timeout=timeout, on_stdout=_on_stdout, on_stderr=_on_stderr)
+                        except TypeError:
+                            if streamed_out or streamed_err:
+                                raise
+                            res = sbx.commands.run(script, timeout=timeout)
+                    else:
+                        res = sbx.commands.run(script, timeout=timeout)
+                    rc = int(getattr(res, "exit_code", 0))
+                    stdout_text = str(getattr(res, "stdout", "") or "")
+                    stderr_text = str(getattr(res, "stderr", "") or "")
+                except Exception as cmd_exc:
+                    is_cmd_exit = (
+                        (bool(cmd_exit_types) and isinstance(cmd_exc, cmd_exit_types))
+                        or type(cmd_exc).__name__ == "CommandExitException"
+                    )
+                    if not is_cmd_exit or not hasattr(cmd_exc, "exit_code"):
+                        raise
+                    rc = int(getattr(cmd_exc, "exit_code", 1))
+                    stdout_text = str(getattr(cmd_exc, "stdout", "") or "")
+                    stderr_text = str(getattr(cmd_exc, "stderr", "") or "")
+
+                if not req.capture_output:
+                    if stdout_text and not streamed_out:
+                        sys.stdout.write(stdout_text)
+                        sys.stdout.flush()
+                    if stderr_text and not streamed_err:
+                        sys.stderr.write(stderr_text)
+                        sys.stderr.flush()
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
-                    pres = sbx.commands.run(pack_cmd, timeout=120)
-                    if int(getattr(pres, "exit_code", 1)) == 0:
-                        sync.unpack_pull_base64(str(getattr(pres, "stdout", "") or ""), req.workdir, specs)
+                    try:
+                        pres = sbx.commands.run(pack_cmd, timeout=120)
+                        if int(getattr(pres, "exit_code", 1)) == 0:
+                            sync.unpack_pull_base64(str(getattr(pres, "stdout", "") or ""), req.workdir, specs)
+                    except Exception:
+                        pass
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("e2b", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
                 health.record(f"e2b:{lane['id']}:{sb_name}", True)
@@ -176,21 +319,34 @@ class E2BProvider(ProviderDriver):
                     provider="e2b",
                     instance=sb_name,
                     duration_sec=dur,
-                    stdout=str(getattr(res, "stdout", "") or "") if req.capture_output else "",
-                    stderr=str(getattr(res, "stderr", "") or "") if req.capture_output else "",
+                    stdout=stdout_text if req.capture_output else "",
+                    stderr=stderr_text if req.capture_output else "",
                 )
         except Exception as exc:
             health.record(f"e2b:{lane['id']}:{sb_name}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "e2b", sb_name, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
         finally:
+            lease.release()
             if sbx is not None:
-                try:
-                    sbx.beta_pause()
-                except Exception:
-                    try:
-                        sbx.kill()
-                    except Exception:
-                        pass
+                with slots.lifecycle_lock(f"e2b-{lane['id']}-{sb_name}", timeout=30.0) as locked:
+                    if locked:
+                        info = slots.inspect_instance_slots(
+                            lane["id"],
+                            sb_name,
+                            job_slots=int(lane.get("job_slots", 2)),
+                            browser_slots=int(lane.get("browser_slots", 1)),
+                        )
+                        if not info["any_busy"]:
+                            try:
+                                if hasattr(sbx, "beta_pause"):
+                                    sbx.beta_pause()
+                                else:
+                                    sbx.kill()
+                            except Exception:
+                                try:
+                                    sbx.kill()
+                                except Exception:
+                                    pass
 
     def provision(self, lane: dict[str, Any]) -> tuple[bool, str]:
         api_key = self._api_key(lane)
