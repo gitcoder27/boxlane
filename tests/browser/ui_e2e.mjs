@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,9 +27,25 @@ async function loadPlaywright() {
   throw new Error("playwright not installed");
 }
 
+async function allocateFreePorts(count) {
+  const servers = [];
+  try {
+    for (let i = 0; i < count; i += 1) {
+      const srv = net.createServer();
+      await new Promise((resolve, reject) => {
+        srv.once("error", reject);
+        srv.listen(0, "127.0.0.1", resolve);
+      });
+      servers.push(srv);
+    }
+    return servers.map((srv) => srv.address().port);
+  } finally {
+    await Promise.all(servers.map((srv) => new Promise((resolve) => srv.close(() => resolve()))));
+  }
+}
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "boxlane-e2e-"));
-const port = 18795 + Math.floor(Math.random() * 400);
-const demoPort = port + 1;
+const [port, demoPort] = await allocateFreePorts(2);
 const baseUrl = `http://127.0.0.1:${port}`;
 const demoUrl = `http://127.0.0.1:${demoPort}`;
 

@@ -14,12 +14,14 @@ def test_rewrite_auto_offloads_heavy_suites_and_preserves_trailing_log_sink():
     assert mode == "offload"
     assert "run --browser -- npx playwright test --workers=2" in rewritten
 
+    exp = gate.explain_rewrite("pytest -q > /tmp/run.log 2>&1")
+    assert exp["action"] == "rewrite" and exp["mode"] == "offload"
+    assert exp["rewritten"].endswith("> /tmp/run.log 2>&1")
+    assert "-- pytest -q" in exp["rewritten"]
+    assert len(exp["steps"]) >= 2
+
     res2 = gate.rewrite_command("pytest -q > /tmp/run.log 2>&1")
-    assert res2 is not None
-    mode2, rewritten2 = res2
-    assert mode2 == "offload"
-    assert rewritten2.endswith("> /tmp/run.log 2>&1")
-    assert "-- pytest -q" in rewritten2
+    assert res2 == ("offload", exp["rewritten"])
 
 
 def test_rewrite_keeps_targeted_and_localhost_local():
@@ -85,11 +87,6 @@ def test_hook_installer_install_and_uninstall(tmp_path: pathlib.Path):
 
 def test_global_pause_custom_rules_and_diff_preview(tmp_path: pathlib.Path):
     from boxlane import config
-
-    # Explain rewrite returns step trace
-    exp = gate.explain_rewrite("pytest -q > /tmp/run.log 2>&1")
-    assert exp["action"] == "rewrite" and exp["mode"] == "offload"
-    assert len(exp["steps"]) >= 2
 
     # Custom rules honored
     config.update_settings({"custom_offload_patterns": ["nx run-many"], "custom_local_patterns": ["prisma studio"]})

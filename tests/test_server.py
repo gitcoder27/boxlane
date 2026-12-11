@@ -1,11 +1,12 @@
 """Integration tests for Boxlane standalone HTTP server & REST API."""
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -13,9 +14,8 @@ from boxlane import config
 from boxlane.server import create_server
 
 
-@pytest.fixture()
-def api_server():
-    # Relax local load threshold so playground run always succeeds even on busy test hosts
+def _seed_local_config() -> None:
+    """Relax local load threshold so playground runs always succeed even on busy test hosts."""
     config.save_config({
         "version": 1,
         "lanes": [
@@ -34,24 +34,50 @@ def api_server():
             }
         ],
     })
-    srv = create_server(host="127.0.0.1", port=0, quiet=True)
+
+
+@contextlib.contextmanager
+def _running_server(
+    *,
+    host: str = "127.0.0.1",
+    auth_token: str | None = None,
+    demo: bool = False,
+    read_only: bool = False,
+) -> Iterator[tuple[str, Any]]:
+    srv = create_server(host=host, port=0, quiet=True, auth_token=auth_token, demo=demo, read_only=read_only)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{port}"
-    srv.shutdown()
-    srv.server_close()
+    try:
+        yield f"http://{host}:{port}", srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
-def _req(base: str, path: str, method: str = "GET", body: dict[str, Any] | None = None, csrf: bool = True):
-    headers = {}
+@pytest.fixture()
+def api_server() -> Iterator[str]:
+    _seed_local_config()
+    with _running_server() as (base, _srv):
+        yield base
+
+
+def _req(
+    base: str,
+    path: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    csrf: bool = True,
+    headers: dict[str, str] | None = None,
+):
+    req_headers = dict(headers or {})
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        req_headers["Content-Type"] = "application/json"
     if csrf and method != "GET":
-        headers["X-Boxlane-CSRF"] = "1"
-    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        req_headers["X-Boxlane-CSRF"] = "1"
+    req = urllib.request.Request(base + path, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
@@ -59,25 +85,31 @@ def _req(base: str, path: str, method: str = "GET", body: dict[str, Any] | None 
         return e.code, json.loads(e.read().decode("utf-8"))
 
 
-def test_full_api_lifecycle_and_csrf_guard(api_server: str):
-    # Static UI serves HTML
-    with urllib.request.urlopen(api_server + "/", timeout=5) as r:
-        html = r.read().decode("utf-8")
-    assert "Boxlane" in html
+def _stream_req(base: str, body: dict[str, Any], timeout: float = 15.0) -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        base + "/api/run/stream",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Boxlane-CSRF": "1"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return [json.loads(ln) for ln in r.read().decode("utf-8").splitlines() if ln.strip()]
 
-    # Health & fleet
+
+def test_lanes_crud_csrf_conflict_and_secret_masking(api_server: str):
+    # Static UI serves HTML & health/fleet endpoints work
+    with urllib.request.urlopen(api_server + "/", timeout=5) as r:
+        assert "Boxlane" in r.read().decode("utf-8")
+
     st, data = _req(api_server, "/api/health")
     assert st == 200 and data["ok"] is True
 
     st, fleet = _req(api_server, "/api/fleet")
-    assert st == 200
-    assert len(fleet["catalog"]) == 10
-    assert fleet["lanes"][0]["id"] == "local"
+    assert st == 200 and len(fleet["catalog"]) == 10 and fleet["lanes"][0]["id"] == "local"
 
     # Mutating call without CSRF header must be rejected (403)
     st_csrf, err_csrf = _req(api_server, "/api/lanes", method="POST", body={"provider": "ssh"}, csrf=False)
-    assert st_csrf == 403
-    assert "CSRF" in err_csrf["error"]
+    assert st_csrf == 403 and "CSRF" in err_csrf["error"]
 
     # Create a new E2B lane with secret credential -> verify secret is never echoed
     st_add, added = _req(
@@ -90,46 +122,15 @@ def test_full_api_lifecycle_and_csrf_guard(api_server: str):
             "credentials": {"api_key": "e2b_super_secret_key_123456"},
         },
     )
-    assert st_add == 201
-    assert added["lane"]["id"] == "e2b-prod"
+    assert st_add == 201 and added["lane"]["id"] == "e2b-prod"
 
     st, fleet2 = _req(api_server, "/api/fleet")
     assert [l["id"] for l in fleet2["lanes"]] == ["e2b-prod", "local"]
-    e2b_card = fleet2["lanes"][0]
-    assert e2b_card["credentials"]["api_key"]["set"] is True
+    assert fleet2["lanes"][0]["credentials"]["api_key"]["set"] is True
     assert "super_secret" not in json.dumps(fleet2)
 
-    # Patch lane settings
-    st_p, patched = _req(api_server, "/api/lanes/e2b-prod", method="PATCH", body={"enabled": False, "max_timeout_sec": 1500})
-    assert st_p == 200
-    assert patched["lane"]["enabled"] is False
-    assert patched["lane"]["max_timeout_sec"] == 1500
-
-    # Reorder lanes
-    st_r, reordered = _req(api_server, "/api/lanes/reorder", method="POST", body={"ids": ["local", "e2b-prod"]})
-    assert st_r == 200
-    assert reordered["lanes"] == ["local", "e2b-prod"]
-
-    # Hook preview & toggle
-    st_hp, hp = _req(api_server, "/api/hooks/preview?cmd=npx+playwright+test")
-    assert st_hp == 200
-    assert hp["mode"] == "offload"
-
-    st_ht, ht = _req(api_server, "/api/hooks/toggle", method="POST", body={"harness": "claude", "enable": True})
-    assert st_ht == 200 and ht["ok"] is True
-
-    # Live Playground Run -> executes on local and appears in history
-    st_run, rdata = _req(api_server, "/api/run", method="POST", body={"cmd": "echo boxlane-api-ok", "lane": "local", "no_sync": True})
-    assert st_run == 200
-    assert rdata["ok"] is True
-    assert "boxlane-api-ok" in rdata["stdout"]
-
-    st_hist, hist = _req(api_server, "/api/history?range=3600")
-    assert st_hist == 200
-    assert hist["total"] >= 1
-
-    # Duplicate create_only lane ID must return 409 Conflict
-    st_dup, err_dup = _req(
+    # Duplicate create_only lane ID returns 409 Conflict
+    st_dup, _ = _req(
         api_server,
         "/api/lanes",
         method="POST",
@@ -137,12 +138,36 @@ def test_full_api_lifecycle_and_csrf_guard(api_server: str):
     )
     assert st_dup == 409
 
-    # Preflight, custom route simulation, hooks diff, settings, and config export
-    st_pf, pf = _req(api_server, "/api/preflight")
-    assert st_pf == 200 and "providers" in pf and "ssh" in pf
+    # Patch, reorder, and delete lane
+    st_p, patched = _req(api_server, "/api/lanes/e2b-prod", method="PATCH", body={"enabled": False, "max_timeout_sec": 1500})
+    assert st_p == 200 and patched["lane"]["enabled"] is False and patched["lane"]["max_timeout_sec"] == 1500
 
-    st_sim, sim = _req(api_server, "/api/route/simulate?browser=1&docker=1&timeout=300")
-    assert st_sim == 200 and sim["selected_lane"] == "local"
+    st_r, reordered = _req(api_server, "/api/lanes/reorder", method="POST", body={"ids": ["local", "e2b-prod"]})
+    assert st_r == 200 and reordered["lanes"] == ["local", "e2b-prod"]
+
+    st_del, ddata = _req(api_server, "/api/lanes/e2b-prod", method="DELETE")
+    assert st_del == 200 and ddata["deleted"] == "e2b-prod"
+
+
+def test_hooks_settings_preflight_and_config_export_api(api_server: str):
+    # Seed a lane with credentials so config export exercises secret redaction
+    st_add, _ = _req(
+        api_server,
+        "/api/lanes",
+        method="POST",
+        body={
+            "provider": "e2b",
+            "config": {"id": "e2b-export", "label": "E2B Export"},
+            "credentials": {"api_key": "e2b_super_secret_export_123456"},
+        },
+    )
+    assert st_add == 201
+
+    st_hp, hp = _req(api_server, "/api/hooks/preview?cmd=npx+playwright+test")
+    assert st_hp == 200 and hp["mode"] == "offload"
+
+    st_ht, ht = _req(api_server, "/api/hooks/toggle", method="POST", body={"harness": "claude", "enable": True})
+    assert st_ht == 200 and ht["ok"] is True
 
     st_diff, diff = _req(api_server, "/api/hooks/diff?harness=claude")
     assert st_diff == 200 and "PreToolUse" in diff["after_json"]
@@ -150,72 +175,60 @@ def test_full_api_lifecycle_and_csrf_guard(api_server: str):
     st_set, sets = _req(api_server, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
     assert st_set == 200 and sets["settings"]["auto_offload_hooks"] is False
 
+    st_pf, pf = _req(api_server, "/api/preflight")
+    assert st_pf == 200 and "providers" in pf and "ssh" in pf
+
+    st_sim, sim = _req(api_server, "/api/route/simulate?browser=1&docker=1&timeout=300")
+    assert st_sim == 200 and sim["selected_lane"] == "local"
+
     st_exp, exp = _req(api_server, "/api/config/export")
     assert st_exp == 200 and "super_secret" not in json.dumps(exp)
 
-    # Streaming NDJSON Playground execution
-    req_s = urllib.request.Request(
-        api_server + "/api/run/stream",
-        data=json.dumps({"cmd": "echo boxlane-stream-ok", "lane": "local", "no_sync": True}).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Boxlane-CSRF": "1"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req_s, timeout=10) as r:
-        lines = [json.loads(ln) for ln in r.read().decode("utf-8").splitlines() if ln.strip()]
+
+def test_run_stream_and_history_api(api_server: str):
+    # Synchronous playground run executes on local
+    st_run, rdata = _req(api_server, "/api/run", method="POST", body={"cmd": "echo boxlane-api-ok", "lane": "local", "no_sync": True})
+    assert st_run == 200 and rdata["ok"] is True and "boxlane-api-ok" in rdata["stdout"]
+
+    # Streaming NDJSON playground execution
+    lines = _stream_req(api_server, {"cmd": "echo boxlane-stream-ok", "lane": "local", "no_sync": True})
     assert any(ev.get("type") == "chunk" and "boxlane-stream-ok" in ev.get("text", "") for ev in lines)
     assert any(ev.get("type") == "done" and ev.get("ok") is True for ev in lines)
 
-    # Delete lane
-    st_del, ddata = _req(api_server, "/api/lanes/e2b-prod", method="DELETE")
-    assert st_del == 200 and ddata["deleted"] == "e2b-prod"
+    # Runs recorded in history
+    st_hist, hist = _req(api_server, "/api/history?range=3600")
+    assert st_hist == 200 and hist["total"] >= 2
 
 
-def test_remote_bind_auth_guard_and_demo_mode():
+def test_auth_guard_readonly_and_demo_mode():
     # Binding non-loopback without auth_token or demo must be refused
     with pytest.raises(ValueError, match="Refusing to bind"):
         create_server(host="0.0.0.0", port=0, quiet=True)
 
     # Auth token protects /api/* endpoints
-    srv_auth = create_server(host="127.0.0.1", port=0, quiet=True, auth_token="secret-token-xyz")
-    port = srv_auth.server_address[1]
-    t = threading.Thread(target=srv_auth.serve_forever, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
+    with _running_server(auth_token="secret-token-xyz") as (base, _srv):
         st_unauth, _ = _req(base, "/api/fleet")
         assert st_unauth == 401
-        req_ok = urllib.request.Request(base + "/api/fleet", headers={"Authorization": "Bearer secret-token-xyz"})
-        with urllib.request.urlopen(req_ok, timeout=5) as r:
-            assert r.status == 200
-    finally:
-        srv_auth.shutdown()
-        srv_auth.server_close()
+        st_auth, _ = _req(base, "/api/fleet", headers={"Authorization": "Bearer secret-token-xyz"})
+        assert st_auth == 200
+
+    # Read-only mode allows GETs and rejects mutations with 403
+    with _running_server(read_only=True) as (base_ro, _srv):
+        st_get, _ = _req(base_ro, "/api/fleet")
+        assert st_get == 200
+        st_post, err_ro = _req(base_ro, "/api/lanes", method="POST", body={"provider": "ssh"})
+        assert st_post == 403 and "read-only" in err_ro["error"].lower()
+        st_patch, _ = _req(base_ro, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
+        assert st_patch == 403
+        st_del, _ = _req(base_ro, "/api/lanes/local", method="DELETE")
+        assert st_del == 403
 
     # Demo sandbox runs cleanly with 6 simulated lanes & zero host shell execution
-    srv_demo = create_server(host="127.0.0.1", port=0, quiet=True, demo=True)
-    port_d = srv_demo.server_address[1]
-    t_d = threading.Thread(target=srv_demo.serve_forever, daemon=True)
-    t_d.start()
-    base_d = f"http://127.0.0.1:{port_d}"
-    try:
+    with _running_server(demo=True) as (base_d, _srv):
         st_f, fleet_d = _req(base_d, "/api/fleet")
         assert st_f == 200 and fleet_d["demo"] is True and len(fleet_d["lanes"]) == 6
         st_r, run_d = _req(base_d, "/api/run", method="POST", body={"cmd": "rm -rf / # never executed"})
         assert st_r == 200 and "Simulated execution" in run_d["stdout"]
-    finally:
-        srv_demo.shutdown()
-        srv_demo.server_close()
-
-
-def _stream_req(base: str, body: dict[str, Any], timeout: float = 15.0) -> list[dict[str, Any]]:
-    req = urllib.request.Request(
-        base + "/api/run/stream",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Boxlane-CSRF": "1"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return [json.loads(ln) for ln in r.read().decode("utf-8").splitlines() if ln.strip()]
 
 
 def test_demo_mode_isolates_host_dotfiles_config_and_binary_paths(tmp_path, monkeypatch):
@@ -245,12 +258,7 @@ def test_demo_mode_isolates_host_dotfiles_config_and_binary_paths(tmp_path, monk
     })
     monkeypatch.setattr(bl_platform, "find_executable", lambda name: f"/home/secretuser/.local/bin/{name}")
 
-    srv = create_server(host="127.0.0.1", port=0, quiet=True, demo=True)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
+    with _running_server(demo=True) as (base, _srv):
         for hid, key, sentinel in (
             ("claude", "PreToolUse", "SENTINEL_CLAUDE_SECRET_999"),
             ("codex", "PreToolUse", "SENTINEL_CODEX_SECRET_999"),
@@ -289,15 +297,9 @@ def test_demo_mode_isolates_host_dotfiles_config_and_binary_paths(tmp_path, monk
         st_h, hooks_data = _req(base, "/api/hooks")
         assert st_h == 200
         assert "/home/secretuser" not in json.dumps(hooks_data)
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
-def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_server: str, monkeypatch):
-    import os
-    import signal
-    import time
+def test_stream_run_multiline_redaction_and_worker_caps(api_server: str, monkeypatch):
     from boxlane import server as bl_server
 
     # 1. Multi-line stdout preserves leading indentation & newlines while redacting secrets
@@ -327,7 +329,14 @@ def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_
     env_out = "".join(ev["text"] for ev in env_events if ev.get("type") == "chunk" and ev.get("stream") == "stdout")
     assert env_out == "1|1|2|job:1"
 
-    # 3. Local stream holds a real flock slot visible in /api/fleet, blocks excess slot-busy runs, and supports /api/run/cancel
+
+def test_local_stream_slot_locking_cancel_and_timeout_escalation(api_server: str, monkeypatch):
+    import os
+    import signal
+    import time
+    from boxlane import server as bl_server, slots as bl_slots
+
+    # 1. Local stream holds a real flock slot visible in /api/fleet, blocks excess runs, and supports /api/run/cancel
     st_patch, _ = _req(api_server, "/api/lanes/local", method="PATCH", body={"job_slots": 1})
     assert st_patch == 200
 
@@ -383,9 +392,7 @@ def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_
     st_f2, fleet_after = _req(api_server, "/api/fleet")
     assert st_f2 == 200 and fleet_after["active_jobs"] == []
 
-    # 3b. TOCTOU race: if try_acquire_slot returns None after simulate_route picked local, must NOT run unbounded
-    from boxlane import slots as bl_slots
-
+    # 2. TOCTOU race: if try_acquire_slot returns None after simulate_route picked local, must NOT run unbounded
     with monkeypatch.context() as mp:
         mp.setattr(bl_slots, "try_acquire_slot", lambda **kw: None)
         race_events = _stream_req(
@@ -398,7 +405,7 @@ def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_
     race_done = next(ev for ev in race_events if ev.get("type") == "done")
     assert race_done["ok"] is False and race_done["rc"] == 125
 
-    # 4. Timeout escalates from SIGTERM -> SIGKILL when child ignores SIGTERM
+    # 3. Timeout escalates from SIGTERM -> SIGKILL when child ignores SIGTERM
     monkeypatch.setattr(bl_server, "_MIN_STREAM_TIMEOUT_SEC", 1)
     monkeypatch.setattr(bl_server, "_KILL_GRACE_SEC", 0.25)
     sent_signals: list[int] = []
@@ -415,12 +422,10 @@ def test_stream_run_multiline_whitespace_redaction_and_local_slot_hardening(api_
         {"cmd": "trap '' TERM; echo trapped; sleep 30", "lane": "local", "timeout_sec": 1, "no_sync": True},
         timeout=10.0,
     )
-    elapsed = time.monotonic() - t0
-    assert elapsed < 6.0
+    assert (time.monotonic() - t0) < 6.0
     to_done = next(ev for ev in to_events if ev.get("type") == "done")
     assert to_done["ok"] is False and to_done["rc"] == 124
-    assert signal.SIGTERM in sent_signals
-    assert signal.SIGKILL in sent_signals
+    assert signal.SIGTERM in sent_signals and signal.SIGKILL in sent_signals
     assert sent_signals.index(signal.SIGTERM) < sent_signals.index(signal.SIGKILL)
 
 
@@ -602,30 +607,12 @@ def test_edit_mode_test_draft_reuses_saved_credentials_without_deleting(api_serv
     assert leftovers == []
 
 
-def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(monkeypatch):
+def test_fleet_cache_coalescing_and_mutation_invalidation(monkeypatch):
     import concurrent.futures
     import time
     from boxlane import router as bl_router
 
-    config.save_config({
-        "version": 1,
-        "lanes": [
-            {
-                "id": "local",
-                "provider": "local",
-                "label": "Local Host",
-                "enabled": True,
-                "max_timeout_sec": 900,
-                "supports_docker": True,
-                "supports_browser": True,
-                "browser_slots": 1,
-                "job_slots": 2,
-                "spillover_max_load": 99.0,
-                "min_free_ram_gib": 0.05,
-            }
-        ],
-    })
-
+    _seed_local_config()
     snap_calls = {"count": 0}
     orig_snap = bl_router.fleet_snapshot
 
@@ -636,12 +623,7 @@ def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(m
 
     monkeypatch.setattr(bl_router, "fleet_snapshot", _counting_snap)
 
-    srv = create_server(host="127.0.0.1", port=0, quiet=True)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
+    with _running_server() as (base, _srv):
         # 1. Two concurrent /api/fleet calls within TTL coalesce into ONE fleet_snapshot() computation
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(_req, base, "/api/fleet")
@@ -666,28 +648,45 @@ def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(m
         )
         assert st_add == 201
         st4, d4 = _req(base, "/api/fleet")
-        assert st4 == 200
-        assert snap_calls["count"] == 2
+        assert st4 == 200 and snap_calls["count"] == 2
         assert [l["id"] for l in d4["lanes"]] == ["ssh-cache-test", "local"]
 
         # 3. PATCH mutation invalidates cache immediately
         st_patch, _ = _req(base, "/api/lanes/ssh-cache-test", method="PATCH", body={"label": "Renamed SSH"})
         assert st_patch == 200
         st5, d5 = _req(base, "/api/fleet")
-        assert st5 == 200
-        assert snap_calls["count"] == 3
+        assert st5 == 200 and snap_calls["count"] == 3
         assert d5["lanes"][0]["label"] == "Renamed SSH"
 
         # 4. DELETE mutation invalidates cache immediately
         st_del, _ = _req(base, "/api/lanes/ssh-cache-test", method="DELETE")
         assert st_del == 200
         st6, d6 = _req(base, "/api/fleet")
-        assert st6 == 200
-        assert snap_calls["count"] == 4
+        assert st6 == 200 and snap_calls["count"] == 4
         assert [l["id"] for l in d6["lanes"]] == ["local"]
 
-        # 5. SSE tick 0 includes static `catalog` (and shares cache with /api/fleet);
-        # subsequent SSE frames omit `catalog` (>50% smaller) and exit cleanly on shutdown_event.
+
+def test_sse_compact_frames_and_prompt_shutdown(monkeypatch):
+    import time
+    from boxlane import router as bl_router
+
+    _seed_local_config()
+    snap_calls = {"count": 0}
+    orig_snap = bl_router.fleet_snapshot
+
+    def _counting_snap():
+        snap_calls["count"] += 1
+        return orig_snap()
+
+    monkeypatch.setattr(bl_router, "fleet_snapshot", _counting_snap)
+
+    with _running_server() as (base, srv):
+        # Prime FleetCache via /api/fleet
+        st0, _ = _req(base, "/api/fleet")
+        assert st0 == 200 and snap_calls["count"] == 1
+
+        # SSE tick 0 includes static `catalog` and shares cache with /api/fleet;
+        # tick 1 omits `catalog` (>50% smaller)
         sse_frames: list[tuple[int, dict[str, Any]]] = []
         sse_err: list[BaseException] = []
 
@@ -708,14 +707,13 @@ def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(m
         t_sse = threading.Thread(target=_read_sse, daemon=True)
         t_sse.start()
 
-        # Wait for tick 0 (should reuse d6's cached snapshot -> still count 4!)
         deadline = time.monotonic() + 3.0
         while len(sse_frames) < 1 and time.monotonic() < deadline:
             time.sleep(0.05)
         assert len(sse_frames) >= 1
         size0, frame0 = sse_frames[0]
         assert "catalog" in frame0 and len(frame0["catalog"]) == 10
-        assert snap_calls["count"] == 4  # shared cache with d6 within TTL
+        assert snap_calls["count"] == 1  # shared cache with /api/fleet within TTL
 
         # Trigger a mutation so tick 1 emits a changed SSE frame without static `catalog`
         st_set, _ = _req(base, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
@@ -725,14 +723,13 @@ def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(m
         while len(sse_frames) < 2 and time.monotonic() < deadline2:
             time.sleep(0.05)
         t_sse.join(timeout=3.0)
-        assert not sse_err
-        assert len(sse_frames) >= 2
+        assert not sse_err and len(sse_frames) >= 2
         size1, frame1 = sse_frames[1]
         assert "catalog" not in frame1
         assert frame1["settings"]["auto_offload_hooks"] is False
         assert size1 < size0 * 0.5, f"expected >50% smaller steady-state SSE frame ({size1} vs {size0})"
 
-        # 6. Active SSE client exits promptly when server shuts down (shutdown_event.wait)
+        # Active SSE client exits promptly when server shuts down (shutdown_event.wait)
         sse_connected = threading.Event()
         sse_exited = threading.Event()
 
@@ -754,8 +751,5 @@ def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(m
         srv.shutdown()
         assert sse_exited.wait(timeout=1.2), "SSE stream did not exit promptly on server shutdown"
         assert (time.monotonic() - t_shut) < 1.2
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 

@@ -2,15 +2,11 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 
 from boxlane import config, health, router
-from boxlane.providers import get_driver, list_catalog
-from boxlane.providers.base import RunRequest, RunResult
-
-
-def test_catalog_exposes_all_10_providers():
-    kinds = {p["kind"] for p in list_catalog()}
-    assert kinds == {"ssh", "instabox", "modal", "freestyle", "simular", "codespaces", "altare", "e2b", "daytona", "local"}
+from boxlane.providers import get_driver, list_drivers
+from boxlane.providers.base import ProviderDriver, RunRequest, RunResult
 
 
 def test_capability_filtering_and_scenario_simulation():
@@ -75,10 +71,12 @@ def test_fleet_snapshot_structure():
     assert "lanes" in snap and len(snap["lanes"]) >= 1
     assert "scenarios" in snap
     assert set(snap["scenarios"].keys()) == {"job", "browser", "docker", "long", "xlong"}
-    assert len(snap["catalog"]) == 10
+    kinds = {p["kind"] for p in snap["catalog"]}
+    assert kinds == {"ssh", "instabox", "modal", "freestyle", "simular", "codespaces", "altare", "e2b", "daytona", "local"}
 
 
-def test_altare_health_key_and_modal_slot_tuning():
+def test_altare_health_key_and_modal_slot_tuning(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     altare_drv = get_driver("altare")
     assert altare_drv is not None
     lane = {"id": "alt-1", "provider": "altare", "host": "node.altare.sh", "user": "root", "enabled": True}
@@ -92,16 +90,17 @@ def test_altare_health_key_and_modal_slot_tuning():
     assert modal_drv._max_slots({"job_slots": 4, "max_slots_per_profile": 8}) == 4
 
 
-def test_e2b_daytona_codespaces_implement_advertised_ops():
-    # Every driver advertising supports_pause / supports_prune must override base methods
-    from boxlane.providers.base import ProviderDriver
-    for kind in ("e2b", "daytona", "codespaces"):
-        drv = get_driver(kind)
-        assert drv is not None
+def test_all_drivers_implement_advertised_ops():
+    # Every registered driver advertising provision / pause / prune must override base methods
+    drivers = list_drivers()
+    assert len(drivers) == 10
+    for drv in drivers:
+        if drv.meta.supports_provision:
+            assert type(drv).provision is not ProviderDriver.provision, f"{drv.meta.kind} missing provision()"
         if drv.meta.supports_pause:
-            assert type(drv).pause is not ProviderDriver.pause
+            assert type(drv).pause is not ProviderDriver.pause, f"{drv.meta.kind} missing pause()"
         if drv.meta.supports_prune:
-            assert type(drv).prune is not ProviderDriver.prune
+            assert type(drv).prune is not ProviderDriver.prune, f"{drv.meta.kind} missing prune()"
 
 
 def test_detect_flags_combined_docker_and_browser_routes_to_docker_lane():
@@ -313,6 +312,7 @@ def test_fleet_snapshot_10_lane_io_memoization_and_scenario_equivalence(tmp_path
     config.save_config({"version": 1, "lanes": lanes})
 
     # Configure all 10 lanes so every lane exercises readiness, health, slots, and budget paths
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(ib_mod, "_instabox_bin", lambda: "/usr/bin/instabox")
     monkeypatch.setattr(fs_mod, "_freestyle_bin", lambda: "/usr/bin/freestyle")
     monkeypatch.setattr(cs_mod, "_gh_bin", lambda: "/usr/bin/gh")
