@@ -20,7 +20,7 @@ import uuid
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 
 from boxlane import __version__, config, gate, health, ledger, paths, platform as bl_platform, router, slots
 from boxlane.demo import DemoSandbox
@@ -38,6 +38,79 @@ _KILL_GRACE_SEC = 1.0
 # Track live streaming playground runs for instant cancellation
 _LIVE_RUNS: dict[str, dict[str, Any]] = {}
 _LIVE_RUNS_LOCK = threading.Lock()
+
+
+class FleetCache:
+    """Short-TTL thread-safe fleet snapshot cache with single-flight coalescing."""
+
+    def __init__(self, ttl_sec: float = 1.0) -> None:
+        self.ttl_sec = max(0.0, float(ttl_sec))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._snap: dict[str, Any] | None = None
+        self._expires_at: float = 0.0
+        self._gen: int = 0
+        self._computing: bool = False
+
+    def get(self, producer: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        while True:
+            with self._cond:
+                now = time.monotonic()
+                if self._snap is not None and now < self._expires_at:
+                    return dict(self._snap)
+                if self._computing:
+                    self._cond.wait(timeout=5.0)
+                    continue
+                self._computing = True
+                start_gen = self._gen
+
+            try:
+                snap = producer()
+            except BaseException:
+                with self._cond:
+                    self._computing = False
+                    self._cond.notify_all()
+                raise
+
+            with self._cond:
+                self._computing = False
+                if self._gen == start_gen:
+                    self._snap = snap
+                    self._expires_at = time.monotonic() + self.ttl_sec
+                self._cond.notify_all()
+                return dict(snap)
+
+    def invalidate(self) -> None:
+        with self._cond:
+            self._gen += 1
+            self._snap = None
+            self._expires_at = 0.0
+            self._cond.notify_all()
+
+
+class BoxlaneHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with shared FleetCache and cooperative SSE shutdown event."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        fleet_cache_ttl: float = 1.0,
+    ) -> None:
+        super().__init__(server_address, RequestHandlerClass)
+        self.shutdown_event = threading.Event()
+        self.fleet_cache = FleetCache(ttl_sec=fleet_cache_ttl)
+
+    def shutdown(self) -> None:
+        self.shutdown_event.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.shutdown_event.set()
+        super().server_close()
 
 
 def _escalate_kill(proc: subprocess.Popen[Any], grace_sec: float = _KILL_GRACE_SEC) -> None:
@@ -239,6 +312,19 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
     def _read_only(self) -> bool:
         return bool(getattr(self.server, "read_only", False))
 
+    def _get_fleet_snapshot(self) -> dict[str, Any]:
+        producer = self._demo.fleet_snapshot if self._demo else router.fleet_snapshot
+        cache: FleetCache | None = getattr(self.server, "fleet_cache", None)
+        snap = cache.get(producer) if cache is not None else dict(producer())
+        snap["read_only"] = self._read_only
+        snap["demo"] = self._demo is not None
+        return snap
+
+    def _invalidate_fleet_cache(self) -> None:
+        cache: FleetCache | None = getattr(self.server, "fleet_cache", None)
+        if cache is not None:
+            cache.invalidate()
+
     def _is_authenticated(self) -> bool:
         tok = self._auth_token
         if not tok:
@@ -358,16 +444,21 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
+        shutdown_event: threading.Event | None = getattr(self.server, "shutdown_event", None)
         last_sig = ""
         ticks = 0
         try:
-            while ticks < 240:
-                snap = self._demo.fleet_snapshot() if self._demo else router.fleet_snapshot()
+            while ticks < 240 and not (shutdown_event is not None and shutdown_event.is_set()):
+                snap = self._get_fleet_snapshot()
                 sig_obj = dict(snap)
                 sig_obj.pop("ts", None)
+                sig_obj.pop("catalog", None)
                 sig = json.dumps(sig_obj, separators=(",", ":"), sort_keys=True)
                 if sig != last_sig or ticks == 0:
-                    payload = f"event: fleet\ndata: {json.dumps(snap, separators=(',', ':'))}\n\n"
+                    frame = dict(snap)
+                    if ticks > 0:
+                        frame.pop("catalog", None)
+                    payload = f"event: fleet\ndata: {json.dumps(frame, separators=(',', ':'))}\n\n"
                     self.wfile.write(payload.encode("utf-8"))
                     self.wfile.flush()
                     last_sig = sig
@@ -375,7 +466,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                 ticks += 1
-                time.sleep(1.5)
+                if shutdown_event is not None:
+                    if shutdown_event.wait(1.5):
+                        break
+                else:
+                    time.sleep(1.5)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -535,6 +630,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         slots.clear_dispatch_context()
 
                     if lease is not None:
+                        self._invalidate_fleet_cache()
                         t0 = time.monotonic()
                         started = time.time()
                         with lease:
@@ -786,6 +882,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         finally:
             with _LIVE_RUNS_LOCK:
                 _LIVE_RUNS.pop(run_id, None)
+            self._invalidate_fleet_cache()
 
     # ---------- GET ----------
     def do_GET(self) -> None:
@@ -826,10 +923,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/fleet":
-            snap = self._demo.fleet_snapshot() if self._demo else router.fleet_snapshot()
-            snap["read_only"] = self._read_only
-            snap["demo"] = self._demo is not None
-            self._send_json(snap)
+            self._send_json(self._get_fleet_snapshot())
             return
 
         if path == "/api/catalog":
@@ -1089,6 +1183,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     position=body.get("position"),
                     create_only=bool(body.get("create_only")),
                 )
+                self._invalidate_fleet_cache()
                 self._send_json(payload, status=st_code)
                 return
 
@@ -1109,6 +1204,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if clean_creds:
                 save_credentials(f"{provider}-{saved['id']}", clean_creds)
 
+            self._invalidate_fleet_cache()
             self._send_json({"ok": True, "lane": saved}, status=201)
             return
 
@@ -1119,9 +1215,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 return
             if self._demo:
                 ordered = self._demo.reorder_lanes(ids)
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "lanes": ordered})
                 return
             lanes = config.reorder_lanes(ids)
+            self._invalidate_fleet_cache()
             self._send_json({"ok": True, "lanes": [l["id"] for l in lanes]})
             return
 
@@ -1133,9 +1231,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 if not ok_h:
                     self._send_error_json(400, msg_h)
                     return
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "message": msg_h, "harnesses": hooks_list})
                 return
             ok, msg = gate.install_hook(hid) if enable else gate.uninstall_hook(hid)
+            self._invalidate_fleet_cache()
             self._send_json({"ok": ok, "message": msg, "harnesses": gate.detect_harnesses()}, status=200 if ok else 400)
             return
 
@@ -1173,6 +1273,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                     threading.Thread(target=_escalate_kill, args=(proc, _KILL_GRACE_SEC), daemon=True).start()
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "message": f"Cancelled run {run_id}"})
                 return
             self._send_json({"ok": False, "message": "No active cancellable run with that ID"}, status=404)
@@ -1191,6 +1292,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     uses_docker=bool(body.get("docker", False)),
                     timeout_sec=max(5, min(1800, int(body.get("timeout_sec", 60)))),
                 )
+                self._invalidate_fleet_cache()
                 self._send_json(res)
                 return
             workdir_str = str(body.get("cwd") or "").strip()
@@ -1220,6 +1322,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 source="ui-playground",
                 verbose=False,
             )
+            self._invalidate_fleet_cache()
             self._send_json({
                 "ok": res.rc == 0,
                 "rc": res.rc,
@@ -1262,11 +1365,13 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(lanes)))) as pool:
                     results = list(pool.map(_probe, lanes))
                 passed = sum(1 for r in results if r["ok"])
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "results": results, "message": f"Tested {len(results)} enabled lanes ({passed} healthy)"})
                 return
 
             if action == "pause_all":
                 if self._demo:
+                    self._invalidate_fleet_cache()
                     self._send_json({"ok": True, "message": "Paused all idle demo cloud VMs ($0 idle)"})
                     return
                 paused = []
@@ -1279,11 +1384,13 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         ok_p, _ = drv.pause(l)
                         if ok_p:
                             paused.append(l["id"])
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "paused": paused, "message": f"Paused {len(paused)} cloud lane(s)" if paused else "No active cloud lanes needed pausing"})
                 return
 
             if action == "reset_health":
                 if self._demo:
+                    self._invalidate_fleet_cache()
                     self._send_json({"ok": True, "message": "Cleared demo circuit breakers"})
                     return
                 if lane_id:
@@ -1298,6 +1405,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 else:
                     health.reset(None)
                     msg = "Cleared all circuit breakers"
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "message": msg})
                 return
 
@@ -1305,13 +1413,16 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 slot_id = str(body.get("slot_id") or "").strip()
                 if self._demo:
                     self._demo.kill_demo_slot(slot_id)
+                    self._invalidate_fleet_cache()
                     self._send_json({"ok": True, "message": "Stopped simulated demo job"})
                     return
                 ok, msg = slots.kill_slot_job(slot_id)
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
                 return
 
             if self._demo:
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "latency_ms": 58, "message": f"Demo `{action}` succeeded on `{lane_id}`"})
                 return
 
@@ -1337,6 +1448,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, f"unknown action `{action}`")
                 return
             lat_ms = int(round((time.monotonic() - t0) * 1000))
+            self._invalidate_fleet_cache()
             self._send_json({"ok": ok, "latency_ms": lat_ms, "message": redact(msg, max_len=400)}, status=200 if ok else 400)
             return
 
@@ -1359,9 +1471,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/settings":
             if self._demo:
                 updated_demo = self._demo.update_settings(body)
+                self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "settings": updated_demo})
                 return
             updated_settings = config.update_settings(body)
+            self._invalidate_fleet_cache()
             self._send_json({"ok": True, "settings": updated_settings})
             return
 
@@ -1375,6 +1489,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if not updated_lane:
                 self._send_error_json(404, f"lane `{lane_id}` not found")
                 return
+            self._invalidate_fleet_cache()
             self._send_json({"ok": True, "lane": updated_lane})
             return
 
@@ -1403,6 +1518,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         updated = config.update_lane(lane_id, patch)
         if clean_creds:
             save_credentials(f"{existing['provider']}-{lane_id}", clean_creds)
+        self._invalidate_fleet_cache()
         self._send_json({"ok": True, "lane": updated})
 
     # ---------- DELETE ----------
@@ -1423,6 +1539,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if not self._demo.delete_lane(lane_id):
                 self._send_error_json(404, f"lane `{lane_id}` not found")
                 return
+            self._invalidate_fleet_cache()
             self._send_json({"ok": True, "deleted": lane_id})
             return
 
@@ -1432,6 +1549,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
         delete_credentials(f"{existing['provider']}-{lane_id}")
         config.delete_lane(lane_id)
+        self._invalidate_fleet_cache()
         self._send_json({"ok": True, "deleted": lane_id})
 
 
@@ -1449,7 +1567,7 @@ def create_server(
         raise ValueError(
             f"Refusing to bind Boxlane UI to non-loopback host `{host}` without --auth-token (or BOXLANE_AUTH_TOKEN) or --demo."
         )
-    srv = ThreadingHTTPServer((host, port), BoxlaneAPIHandler)
+    srv = BoxlaneHTTPServer((host, port), BoxlaneAPIHandler)
     srv.daemon_threads = True
     srv.quiet = quiet  # type: ignore[attr-defined]
     srv.auth_token = eff_token  # type: ignore[attr-defined]

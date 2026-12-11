@@ -601,3 +601,161 @@ def test_edit_mode_test_draft_reuses_saved_credentials_without_deleting(api_serv
     leftovers = [p.name for p in paths.credentials_dir().iterdir() if "__draft_" in p.name]
     assert leftovers == []
 
+
+def test_fleet_cache_coalescing_mutation_invalidation_and_sse_compact_shutdown(monkeypatch):
+    import concurrent.futures
+    import time
+    from boxlane import router as bl_router
+
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {
+                "id": "local",
+                "provider": "local",
+                "label": "Local Host",
+                "enabled": True,
+                "max_timeout_sec": 900,
+                "supports_docker": True,
+                "supports_browser": True,
+                "browser_slots": 1,
+                "job_slots": 2,
+                "spillover_max_load": 99.0,
+                "min_free_ram_gib": 0.05,
+            }
+        ],
+    })
+
+    snap_calls = {"count": 0}
+    orig_snap = bl_router.fleet_snapshot
+
+    def _counting_snap():
+        snap_calls["count"] += 1
+        time.sleep(0.06)
+        return orig_snap()
+
+    monkeypatch.setattr(bl_router, "fleet_snapshot", _counting_snap)
+
+    srv = create_server(host="127.0.0.1", port=0, quiet=True)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Two concurrent /api/fleet calls within TTL coalesce into ONE fleet_snapshot() computation
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_req, base, "/api/fleet")
+            f2 = pool.submit(_req, base, "/api/fleet")
+            st1, d1 = f1.result(timeout=5)
+            st2, d2 = f2.result(timeout=5)
+        assert st1 == 200 and st2 == 200
+        assert len(d1["catalog"]) == 10 and len(d2["catalog"]) == 10
+        assert snap_calls["count"] == 1
+
+        # Subsequent call within TTL reuses cached snapshot (still 1)
+        st3, d3 = _req(base, "/api/fleet")
+        assert st3 == 200 and len(d3["catalog"]) == 10
+        assert snap_calls["count"] == 1
+
+        # 2. POST mutation invalidates cache immediately
+        st_add, _ = _req(
+            base,
+            "/api/lanes",
+            method="POST",
+            body={"provider": "ssh", "config": {"id": "ssh-cache-test", "host": "10.0.0.99"}},
+        )
+        assert st_add == 201
+        st4, d4 = _req(base, "/api/fleet")
+        assert st4 == 200
+        assert snap_calls["count"] == 2
+        assert [l["id"] for l in d4["lanes"]] == ["ssh-cache-test", "local"]
+
+        # 3. PATCH mutation invalidates cache immediately
+        st_patch, _ = _req(base, "/api/lanes/ssh-cache-test", method="PATCH", body={"label": "Renamed SSH"})
+        assert st_patch == 200
+        st5, d5 = _req(base, "/api/fleet")
+        assert st5 == 200
+        assert snap_calls["count"] == 3
+        assert d5["lanes"][0]["label"] == "Renamed SSH"
+
+        # 4. DELETE mutation invalidates cache immediately
+        st_del, _ = _req(base, "/api/lanes/ssh-cache-test", method="DELETE")
+        assert st_del == 200
+        st6, d6 = _req(base, "/api/fleet")
+        assert st6 == 200
+        assert snap_calls["count"] == 4
+        assert [l["id"] for l in d6["lanes"]] == ["local"]
+
+        # 5. SSE tick 0 includes static `catalog` (and shares cache with /api/fleet);
+        # subsequent SSE frames omit `catalog` (>50% smaller) and exit cleanly on shutdown_event.
+        sse_frames: list[tuple[int, dict[str, Any]]] = []
+        sse_err: list[BaseException] = []
+
+        def _read_sse():
+            try:
+                req = urllib.request.Request(base + "/api/stream")
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if line.startswith("data:"):
+                            payload_str = line[5:].strip()
+                            sse_frames.append((len(payload_str.encode("utf-8")), json.loads(payload_str)))
+                            if len(sse_frames) >= 2:
+                                break
+            except BaseException as exc:
+                sse_err.append(exc)
+
+        t_sse = threading.Thread(target=_read_sse, daemon=True)
+        t_sse.start()
+
+        # Wait for tick 0 (should reuse d6's cached snapshot -> still count 4!)
+        deadline = time.monotonic() + 3.0
+        while len(sse_frames) < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(sse_frames) >= 1
+        size0, frame0 = sse_frames[0]
+        assert "catalog" in frame0 and len(frame0["catalog"]) == 10
+        assert snap_calls["count"] == 4  # shared cache with d6 within TTL
+
+        # Trigger a mutation so tick 1 emits a changed SSE frame without static `catalog`
+        st_set, _ = _req(base, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
+        assert st_set == 200
+
+        deadline2 = time.monotonic() + 4.0
+        while len(sse_frames) < 2 and time.monotonic() < deadline2:
+            time.sleep(0.05)
+        t_sse.join(timeout=3.0)
+        assert not sse_err
+        assert len(sse_frames) >= 2
+        size1, frame1 = sse_frames[1]
+        assert "catalog" not in frame1
+        assert frame1["settings"]["auto_offload_hooks"] is False
+        assert size1 < size0 * 0.5, f"expected >50% smaller steady-state SSE frame ({size1} vs {size0})"
+
+        # 6. Active SSE client exits promptly when server shuts down (shutdown_event.wait)
+        sse_connected = threading.Event()
+        sse_exited = threading.Event()
+
+        def _hold_sse():
+            try:
+                with urllib.request.urlopen(base + "/api/stream", timeout=10) as resp:
+                    for raw in resp:
+                        if raw.startswith(b"data:"):
+                            sse_connected.set()
+            except Exception:
+                pass
+            finally:
+                sse_exited.set()
+
+        t_hold = threading.Thread(target=_hold_sse, daemon=True)
+        t_hold.start()
+        assert sse_connected.wait(timeout=3.0)
+        t_shut = time.monotonic()
+        srv.shutdown()
+        assert sse_exited.wait(timeout=1.2), "SSE stream did not exit promptly on server shutdown"
+        assert (time.monotonic() - t_shut) < 1.2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

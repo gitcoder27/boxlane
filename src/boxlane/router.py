@@ -1,6 +1,7 @@
 """Multi-lane compute router, failover cascade engine, and fleet snapshot builder."""
 from __future__ import annotations
 
+import datetime
 import pathlib
 import sys
 import threading
@@ -62,6 +63,278 @@ def _call_check_ready(
     return drv.check_ready(lane, is_browser=is_browser, uses_docker=uses_docker, cwd=cwd)
 
 
+def _health_check_from_map(health_map: dict[str, dict[str, Any]], key: str) -> tuple[bool, str]:
+    entry = health_map.get(key)
+    if not isinstance(entry, dict) or not entry.get("tripped"):
+        return True, ""
+    rem = max(1, int(entry.get("remaining_sec") or 1))
+    reason = str(entry.get("reason") or "unhealthy").strip()
+    return False, f"{reason} (cooldown {rem}s)"
+
+
+def _slot_accepts(sinfo: dict[str, Any], *, is_browser: bool, exclusive_browser: bool = True) -> bool:
+    if exclusive_browser:
+        if is_browser:
+            return not bool(sinfo.get("any_busy"))
+        return int(sinfo.get("browser_busy", 0)) == 0 and int(sinfo.get("job_busy", 0)) < int(sinfo.get("job_total", 0))
+    if is_browser:
+        return int(sinfo.get("browser_busy", 0)) < int(sinfo.get("browser_total", 0))
+    return int(sinfo.get("job_busy", 0)) < int(sinfo.get("job_total", 0))
+
+
+def _check_instabox_live_memo(
+    drv: Any,
+    lane: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    non_blocking: bool,
+) -> tuple[bool, str]:
+    cached = entry.get("instabox_live")
+    if cached is not None:
+        return cached
+    box_info, err = drv._get_info(lane, non_blocking=non_blocking)
+    if box_info is None:
+        res = (False, f"unreachable: {err}")
+        entry["instabox_live"] = res
+        return res
+    cooldown_until = box_info.get("cooldown_until") or box_info.get("cooldownUntil")
+    if isinstance(cooldown_until, str) and cooldown_until:
+        try:
+            dt = datetime.datetime.fromisoformat(cooldown_until.replace("Z", "+00:00"))
+            if dt.timestamp() > time.time():
+                res = (False, "cooldown active")
+                entry["instabox_live"] = res
+                return res
+        except ValueError:
+            pass
+    min_rw = float(lane.get("min_runway_min", 10.0) or 0.0)
+    if min_rw > 0:
+        rem_min = None
+        for key in ("remaining_minutes", "runway_minutes", "session_remaining_min"):
+            val = box_info.get(key)
+            if isinstance(val, (int, float)):
+                rem_min = float(val)
+                break
+        if rem_min is None:
+            for key in ("remaining_seconds", "session_remaining_sec"):
+                val = box_info.get(key)
+                if isinstance(val, (int, float)):
+                    rem_min = float(val) / 60.0
+                    break
+        if rem_min is None:
+            max_m = box_info.get("max_runtime_minutes") or box_info.get("session_limit_minutes")
+            used_m = box_info.get("runtime_minutes") or box_info.get("uptime_minutes")
+            if isinstance(max_m, (int, float)) and isinstance(used_m, (int, float)):
+                rem_min = float(max_m) - float(used_m)
+        if rem_min is not None and rem_min < min_rw:
+            res = (False, f"low runway ({rem_min:.1f}m < {min_rw:.0f}m)")
+            entry["instabox_live"] = res
+            return res
+    res = (True, "ready")
+    entry["instabox_live"] = res
+    return res
+
+
+def _check_lane_ready_memoized(
+    drv: Any,
+    lane: dict[str, Any],
+    *,
+    is_browser: bool,
+    uses_docker: bool,
+    cwd: str,
+    non_blocking: bool,
+    memo: dict[str, Any] | None,
+) -> tuple[bool, str, str | None]:
+    if memo is None or cwd:
+        return _call_check_ready(
+            drv,
+            lane,
+            is_browser=is_browser,
+            uses_docker=uses_docker,
+            cwd=cwd,
+            non_blocking=non_blocking,
+        )
+
+    lane_id = str(lane.get("id") or "")
+    cache_key = (lane_id, bool(is_browser), bool(uses_docker))
+    ready_cache: dict[tuple[str, bool, bool], tuple[bool, str, str | None]] = memo["ready_cache"]
+    if cache_key in ready_cache:
+        return ready_cache[cache_key]
+
+    entry = memo["lanes"].get(lane_id)
+    # Honor direct monkeypatches on driver instances or lanes missing from memo
+    if entry is None or "check_ready" in getattr(drv, "__dict__", {}):
+        res = _call_check_ready(
+            drv,
+            lane,
+            is_browser=is_browser,
+            uses_docker=uses_docker,
+            cwd=cwd,
+            non_blocking=non_blocking,
+        )
+        ready_cache[cache_key] = res
+        return res
+
+    provider = str(lane.get("provider") or "")
+    ok_cfg, cfg_reason = entry["configured"]
+    insts: list[str] = entry["instances"]
+    budget: dict[str, Any] = entry["budget"]
+    inst_slots: dict[str, dict[str, Any]] = entry["inst_slots"]
+    health_map: dict[str, dict[str, Any]] = memo["health_map"]
+    host: dict[str, Any] = memo["host"]
+
+    res: tuple[bool, str, str | None]
+    if provider == "local":
+        min_ram = float(lane.get("min_free_ram_gib", 1.5))
+        avail_ram = float(host.get("mem_available_gib") if host.get("mem_available_gib") is not None else 8.0)
+        if avail_ram < min_ram:
+            res = (False, f"low free RAM ({avail_ram:.1f} < {min_ram:.1f} GiB)", None)
+        else:
+            max_load = float(lane.get("spillover_max_load", 3.0))
+            l1 = float((host.get("load") or [0.0])[0])
+            if l1 > max_load:
+                res = (False, f"high host load ({l1:.2f} > {max_load:.1f})", None)
+            else:
+                sinfo = inst_slots.get("host") or {}
+                if is_browser:
+                    if int(sinfo.get("browser_busy", 0)) >= int(sinfo.get("browser_total", 0)):
+                        res = (False, "local browser slot busy", None)
+                    else:
+                        res = (True, "ready", "host")
+                else:
+                    if int(sinfo.get("job_busy", 0)) >= int(sinfo.get("job_total", 0)):
+                        res = (False, "local test slots busy", None)
+                    else:
+                        res = (True, "ready", "host")
+    elif not ok_cfg:
+        res = (False, cfg_reason, None)
+    elif provider == "instabox":
+        box = insts[0] if insts else str(lane.get("box") or "boxlane-worker")
+        h_ok, h_reason = _health_check_from_map(health_map, f"instabox:{lane_id}:{box}")
+        if not h_ok:
+            res = (False, h_reason, None)
+        else:
+            sinfo = inst_slots.get(box) or {}
+            if not _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                res = (False, "busy", None)
+            else:
+                live_ok, live_reason = _check_instabox_live_memo(drv, lane, entry, non_blocking=non_blocking)
+                res = (True, "ready", box) if live_ok else (False, live_reason, None)
+    elif provider == "modal":
+        h_ok, h_reason = _health_check_from_map(health_map, f"modal:{lane_id}")
+        if not h_ok:
+            res = (False, h_reason, None)
+        elif not budget.get("ok", True):
+            res = (False, str(budget.get("reason") or "all Modal slots busy"), None)
+        else:
+            cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
+            max_slots = drv._max_slots(lane) if hasattr(drv, "_max_slots") else max(1, int(lane.get("job_slots", lane.get("max_slots_per_profile", 8))))
+            total_used = float(budget.get("used") or 0.0)
+            chosen: str | None = None
+            for prof in insts:
+                if len(insts) > 1 and total_used >= cap_per:
+                    prof_used = entry.setdefault("modal_prof_used", {})
+                    if prof not in prof_used:
+                        prof_used[prof], _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=prof)
+                    if prof_used[prof] >= cap_per:
+                        continue
+                sinfo = inst_slots.get(prof) or {}
+                if int(sinfo.get("job_busy", 0)) < max_slots:
+                    chosen = prof
+                    break
+            if chosen is not None:
+                res = (True, "ready", chosen)
+            else:
+                res = (False, str(budget.get("reason") or "all Modal slots busy"), None)
+    elif provider == "freestyle":
+        cap = float(lane.get("monthly_vcpu_hrs_cap", 180.0))
+        used = float(budget.get("used") or 0.0)
+        if uses_docker:
+            bud_ok = used < cap
+            bud_reason = "" if bud_ok else "Freestyle monthly cap reached"
+        else:
+            bud_ok = bool(budget.get("ok", True))
+            bud_reason = str(budget.get("reason") or "Freestyle reserved for Docker jobs")
+        if not bud_ok:
+            res = (False, bud_reason, None)
+        else:
+            chosen = None
+            for vm in insts:
+                h_ok, _ = _health_check_from_map(health_map, f"freestyle:{lane_id}:{vm}")
+                if not h_ok:
+                    continue
+                sinfo = inst_slots.get(vm) or {}
+                if _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                    chosen = vm
+                    break
+            res = (True, "ready", chosen) if chosen is not None else (False, "all Freestyle VMs busy or unhealthy", None)
+    elif provider == "e2b":
+        if not budget.get("ok", True):
+            res = (False, str(budget.get("reason") or "E2B local spend cap reached"), None)
+        else:
+            chosen = None
+            for sb in insts:
+                h_ok, _ = _health_check_from_map(health_map, f"e2b:{lane_id}:{sb}")
+                if not h_ok:
+                    continue
+                sinfo = inst_slots.get(sb) or {}
+                if _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                    chosen = sb
+                    break
+            res = (True, "ready", chosen) if chosen is not None else (False, "all E2B sandboxes busy or unhealthy", None)
+    elif provider in ("simular", "daytona"):
+        if not budget.get("ok", True):
+            res = (False, str(budget.get("reason") or "budget cap reached"), None)
+        else:
+            inst = insts[0] if insts else lane_id
+            h_ok, h_reason = _health_check_from_map(health_map, f"{provider}:{lane_id}:{inst}")
+            if not h_ok:
+                res = (False, h_reason, None)
+            else:
+                sinfo = inst_slots.get(inst) or {}
+                if not _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                    res = (False, "busy", None)
+                else:
+                    res = (True, "ready", inst)
+    elif provider == "codespaces":
+        if not budget.get("ok", True):
+            res = (False, str(budget.get("reason") or "GitHub Codespaces monthly core-hr cap reached"), None)
+        else:
+            inst = insts[0] if insts else lane_id
+            h_ok, h_reason = _health_check_from_map(health_map, f"codespaces:{lane_id}")
+            if not h_ok:
+                res = (False, h_reason, None)
+            else:
+                sinfo = inst_slots.get(inst) or {}
+                if not _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                    res = (False, "busy", None)
+                else:
+                    res = (True, "ready", inst)
+    elif provider in ("ssh", "altare"):
+        inst = insts[0] if insts else lane_id
+        h_ok, h_reason = _health_check_from_map(health_map, f"{provider}:{lane_id}")
+        if not h_ok:
+            res = (False, h_reason, None)
+        else:
+            sinfo = inst_slots.get(inst) or {}
+            if not _slot_accepts(sinfo, is_browser=is_browser, exclusive_browser=True):
+                res = (False, "busy", None)
+            else:
+                res = (True, "ready", inst)
+    else:
+        res = _call_check_ready(
+            drv,
+            lane,
+            is_browser=is_browser,
+            uses_docker=uses_docker,
+            cwd=cwd,
+            non_blocking=non_blocking,
+        )
+
+    ready_cache[cache_key] = res
+    return res
+
+
 def simulate_route(
     lanes: list[dict[str, Any]],
     *,
@@ -71,6 +344,7 @@ def simulate_route(
     cwd: str = "",
     pin_lane: str | None = None,
     non_blocking: bool = False,
+    _snapshot_memo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dry-run routing decision for a workload scenario (used by CLI & live topology UI)."""
     skipped: list[dict[str, Any]] = []
@@ -90,13 +364,14 @@ def simulate_route(
         if drv is None:
             skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": "unknown driver"})
             continue
-        ready, reason, inst = _call_check_ready(
+        ready, reason, inst = _check_lane_ready_memoized(
             drv,
             lane,
             is_browser=is_browser,
             uses_docker=uses_docker,
             cwd=cwd,
             non_blocking=non_blocking,
+            memo=_snapshot_memo,
         )
         if ready:
             return {
@@ -348,6 +623,14 @@ def fleet_snapshot() -> dict[str, Any]:
     lanes = cfg["lanes"]
     flocks = slots.read_proc_flocks()
     health_map = health.read_all()
+    host = bl_platform.host_snapshot()
+    memo: dict[str, Any] = {
+        "flocks": flocks,
+        "health_map": health_map,
+        "host": host,
+        "lanes": {},
+        "ready_cache": {},
+    }
 
     lane_cards: list[dict[str, Any]] = []
     all_jobs: list[dict[str, Any]] = []
@@ -363,6 +646,7 @@ def fleet_snapshot() -> dict[str, Any]:
             ok_cfg, cfg_reason, insts, budget = False, "unknown driver", [], {"ok": False, "label": "Unknown"}
 
         inst_states: list[dict[str, Any]] = []
+        inst_slots: dict[str, dict[str, Any]] = {}
         total_job_busy = 0
         total_job_cap = 0
         total_browser_busy = 0
@@ -371,7 +655,10 @@ def fleet_snapshot() -> dict[str, Any]:
         lane_label = lane.get("label") or meta.get("name") or lane["id"]
         lane_jobs: list[dict[str, Any]] = []
         for inst in insts:
-            job_cap_eff = int(lane.get("job_slots", lane.get("max_slots_per_profile", 2)))
+            if lane["provider"] == "modal" and drv and hasattr(drv, "_max_slots"):
+                job_cap_eff = drv._max_slots(lane)
+            else:
+                job_cap_eff = int(lane.get("job_slots", lane.get("max_slots_per_profile", 2)))
             browser_cap_eff = (
                 job_cap_eff
                 if lane["provider"] == "modal"
@@ -384,6 +671,7 @@ def fleet_snapshot() -> dict[str, Any]:
                 browser_slots=browser_cap_eff,
                 flocks=flocks,
             )
+            inst_slots[inst] = sinfo
             total_job_busy += sinfo["job_busy"]
             total_job_cap += sinfo["job_total"]
             total_browser_busy += sinfo["browser_busy"]
@@ -402,6 +690,13 @@ def fleet_snapshot() -> dict[str, Any]:
                 **sinfo,
                 "health": h_entry,
             })
+
+        memo["lanes"][lane["id"]] = {
+            "configured": (ok_cfg, cfg_reason),
+            "instances": insts,
+            "budget": budget,
+            "inst_slots": inst_slots,
+        }
 
         tripped_states = [s for s in inst_states if s["health"].get("tripped")]
         all_tripped = bool(inst_states) and all(s["health"].get("tripped") for s in inst_states)
@@ -430,7 +725,15 @@ def fleet_snapshot() -> dict[str, Any]:
             ready_reason = partial_reason
         else:
             is_rdy, r_reason, _ = (
-                _call_check_ready(drv, lane, is_browser=False, uses_docker=False, cwd="", non_blocking=True)
+                _check_lane_ready_memoized(
+                    drv,
+                    lane,
+                    is_browser=False,
+                    uses_docker=False,
+                    cwd="",
+                    non_blocking=True,
+                    memo=memo,
+                )
                 if drv
                 else (False, "unknown driver", None)
             )
@@ -477,14 +780,13 @@ def fleet_snapshot() -> dict[str, Any]:
         })
 
     scenarios = {
-        "job": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=300, non_blocking=True),
-        "browser": simulate_route(lanes, is_browser=True, uses_docker=False, timeout_sec=300, non_blocking=True),
-        "docker": simulate_route(lanes, is_browser=False, uses_docker=True, timeout_sec=300, non_blocking=True),
-        "long": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=720, non_blocking=True),
-        "xlong": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=1000, non_blocking=True),
+        "job": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=300, non_blocking=True, _snapshot_memo=memo),
+        "browser": simulate_route(lanes, is_browser=True, uses_docker=False, timeout_sec=300, non_blocking=True, _snapshot_memo=memo),
+        "docker": simulate_route(lanes, is_browser=False, uses_docker=True, timeout_sec=300, non_blocking=True, _snapshot_memo=memo),
+        "long": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=720, non_blocking=True, _snapshot_memo=memo),
+        "xlong": simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=1000, non_blocking=True, _snapshot_memo=memo),
     }
 
-    host = bl_platform.host_snapshot()
     cores = max(1, int(host.get("cores") or 1))
     l1 = float((host.get("load") or [0.0])[0])
     avail_ram = float(host.get("mem_available_gib") or 8.0)

@@ -36,6 +36,7 @@
     lastFleetTopologySig: "",
     lastOriginsSig: "",
     sse: null,
+    fallbackTimerId: null,
     offline: false,
     paletteIdx: 0,
     lastFocusedEl: null,
@@ -227,11 +228,10 @@
   }
 
   // Safe, XSS-proof ANSI SGR to HTML renderer
-  function ansiToHtml(raw) {
+  function ansiToHtml(raw, active = new Set()) {
     const text = String(raw || "");
     const parts = text.split(/(\x1b\[[0-9;]*m)/g);
     let out = "";
-    const active = new Set();
     const colorMap = {
       "31": "ansi-red", "91": "ansi-red",
       "32": "ansi-green", "92": "ansi-green",
@@ -369,6 +369,10 @@
 
   // ---------- AUTH GATE ----------
   function showAuthGate() {
+    if (state.sse) {
+      try { state.sse.close(); } catch {}
+      state.sse = null;
+    }
     $("authGate").hidden = false;
     $("appShell").hidden = true;
     $("authTokenInput")?.focus();
@@ -417,6 +421,9 @@
 
   // ---------- DATA LOADERS & SSE ----------
   function applyFleetSnapshot(snap, { preserveInspectorFocus = false } = {}) {
+    if (!snap.catalog && state.fleet && state.fleet.catalog) {
+      snap.catalog = state.fleet.catalog;
+    }
     state.fleet = snap;
     if (snap.demo) $("demoBanner").hidden = false;
     if (snap.version && $("brandVer")) $("brandVer").textContent = `v${snap.version}`;
@@ -521,6 +528,16 @@
       }
     };
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && $("authGate").hidden) {
+      const closed = !state.sse || (typeof EventSource !== "undefined" && state.sse.readyState === EventSource.CLOSED);
+      if (closed) {
+        startSSE();
+        loadFleet({ silent: true });
+      }
+    }
+  });
 
   // ---------- RENDER TOPBAR ----------
   function renderTopbar() {
@@ -754,7 +771,7 @@
         recent.slice(0, 3).forEach((ev, idx) => {
           const targetLabel = laneNameById[ev.lane_id] || ev.lane_id;
           html.push(`
-            <div class="origin-recent-row" data-recent-idx="${idx}" data-lane-id="${esc(ev.lane_id)}" title="${esc(ev.cmd || "")}">
+            <div class="origin-recent-row" data-recent-idx="${idx}" data-lane-id="${esc(ev.lane_id)}" tabindex="0" role="button" title="${esc(ev.cmd || "")}">
               <div class="origin-recent-top">
                 <span class="origin-recent-proj">
                   <span class="status-dot ${ev.ok ? "dot-ok" : "dot-danger"}"></span>
@@ -803,7 +820,7 @@
         recent.slice(0, 4).forEach((ev, idx) => {
           const targetLabel = laneNameById[ev.lane_id] || ev.lane_id;
           html.push(`
-            <div class="origin-recent-row" data-recent-idx="${idx}" data-lane-id="${esc(ev.lane_id)}" title="${esc(ev.cmd || "")}">
+            <div class="origin-recent-row" data-recent-idx="${idx}" data-lane-id="${esc(ev.lane_id)}" tabindex="0" role="button" title="${esc(ev.cmd || "")}">
               <div class="origin-recent-top">
                 <span class="origin-recent-proj">
                   <span class="status-dot ${ev.ok ? "dot-ok" : "dot-danger"}"></span>
@@ -843,9 +860,16 @@
     list.querySelectorAll(".origin-recent-row").forEach((el) => {
       el.onmouseenter = () => setHoverTrace(el.dataset.laneId, null);
       el.onmouseleave = () => setHoverTrace(null, null);
-      el.onclick = () => {
+      const openRecent = () => {
         const evObj = recent[Number(el.dataset.recentIdx)];
-        if (evObj) openRunDetailDrawer(evObj);
+        if (evObj) openHistoryDetail(evObj);
+      };
+      el.onclick = openRecent;
+      el.onkeydown = (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          openRecent();
+        }
       };
     });
   }
@@ -2465,7 +2489,12 @@
       try {
         const res = await api("/api/lanes/test-draft", {
           method: "POST",
-          body: JSON.stringify({ provider: meta.kind, config: cfg, credentials }),
+          body: JSON.stringify({
+            provider: meta.kind,
+            lane_id: isEdit ? editLane.id : undefined,
+            config: cfg,
+            credentials,
+          }),
         });
         banner.className = "test-result-banner ok";
         banner.textContent = `OK (${res.latency_ms}ms) · ${res.message}`;
@@ -2812,6 +2841,11 @@
     let stdoutBuf = "";
     let stderrBuf = "";
     let metaInfo = { lane_id: "...", provider: "", instance: "" };
+    const stdoutAnsi = new Set();
+    const stderrAnsi = new Set();
+    let sawOutput = false;
+    let hasStdout = false;
+    let hasStderr = false;
 
     out.innerHTML = `
       <div class="pg-exec-head">
@@ -2821,8 +2855,19 @@
         </div>
         <button class="btn btn-sm btn-ghost" id="btnCopyPg" type="button" style="color:#d2d6e4;">${ICONS.copy}<span>Copy output</span></button>
       </div>
-      <div class="pg-exec-body" id="pgExecBody"><span class="ansi-dim">$ ${esc(cmd)}\n</span></div>
+      <div class="pg-exec-body" id="pgExecBody"><div class="pg-stdout" id="pgStdout"><span class="ansi-dim" id="pgPlaceholder">$ ${esc(cmd)}\n</span></div><div class="pg-stderr" id="pgStderr" hidden></div></div>
     `;
+
+    const bodyEl = $("pgExecBody");
+    const stdoutEl = $("pgStdout");
+    const stderrEl = $("pgStderr");
+    const copyBtn = $("btnCopyPg");
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        const combined = (stdoutBuf + (stderrBuf ? "\n" + stderrBuf : "")).trim();
+        copyText(combined, "Copied command output");
+      };
+    }
 
     const envList = ($("pgEnv")?.value || "").split(",").map((s) => s.trim()).filter((s) => s.includes("="));
     const pullList = ($("pgPull")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -2847,6 +2892,11 @@
         }),
       });
 
+      if (res.status === 401) {
+        showAuthGate();
+        throw new Error("Authentication required");
+      }
+
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `HTTP ${res.status}`);
@@ -2857,6 +2907,49 @@
       let lineBuf = "";
       let finalEvt = null;
 
+      const handleStreamLine = (rawLine) => {
+        if (!rawLine.trim()) return;
+        let evt;
+        try { evt = JSON.parse(rawLine); } catch { return; }
+        if (evt.type === "phase") {
+          setStepperPhase(evt.phase, true);
+        } else if (evt.type === "meta") {
+          metaInfo = evt;
+          const mEl = $("pgExecMeta");
+          if (mEl && evt.lane_id) {
+            mEl.innerHTML = `<span class="status-dot dot-info dot-pulse"></span><span>lane <strong>${esc(evt.lane_id)}</strong></span><span>${esc(evt.provider)}:${esc(evt.instance || "")}</span>`;
+          }
+        } else if (evt.type === "chunk") {
+          const text = String(evt.text || "");
+          if (!sawOutput) {
+            sawOutput = true;
+            const ph = $("pgPlaceholder");
+            if (ph) ph.remove();
+          }
+          if (evt.stream === "stderr") {
+            stderrBuf += text;
+            hasStderr = true;
+            if (stderrEl) {
+              stderrEl.hidden = false;
+              stderrEl.insertAdjacentHTML("beforeend", ansiToHtml(text, stderrAnsi));
+            }
+          } else {
+            stdoutBuf += text;
+            hasStdout = true;
+            if (stdoutEl) {
+              stdoutEl.insertAdjacentHTML("beforeend", ansiToHtml(text, stdoutAnsi));
+            }
+          }
+          if (bodyEl) {
+            bodyEl.scrollTop = bodyEl.scrollHeight;
+          }
+        } else if (evt.type === "done") {
+          finalEvt = evt;
+        } else if (evt.type === "error") {
+          throw new Error(evt.message || "Execution error");
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -2865,32 +2958,11 @@
         lineBuf = lines.pop() || "";
 
         for (const rawLine of lines) {
-          if (!rawLine.trim()) continue;
-          let evt;
-          try { evt = JSON.parse(rawLine); } catch { continue; }
-          if (evt.type === "phase") {
-            setStepperPhase(evt.phase, true);
-          } else if (evt.type === "meta") {
-            metaInfo = evt;
-            const mEl = $("pgExecMeta");
-            if (mEl && evt.lane_id) {
-              mEl.innerHTML = `<span class="status-dot dot-info dot-pulse"></span><span>lane <strong>${esc(evt.lane_id)}</strong></span><span>${esc(evt.provider)}:${esc(evt.instance || "")}</span>`;
-            }
-          } else if (evt.type === "chunk") {
-            if (evt.stream === "stderr") stderrBuf += evt.text;
-            else stdoutBuf += evt.text;
-            const bodyEl = $("pgExecBody");
-            if (bodyEl) {
-              bodyEl.innerHTML = ansiToHtml(stdoutBuf || (stderrBuf ? "" : "(streaming...)")) + (stderrBuf ? `<div class="pg-stderr">${ansiToHtml(stderrBuf)}</div>` : "");
-              bodyEl.scrollTop = bodyEl.scrollHeight;
-            }
-          } else if (evt.type === "done") {
-            finalEvt = evt;
-          } else if (evt.type === "error") {
-            throw new Error(evt.message || "Execution error");
-          }
+          handleStreamLine(rawLine);
         }
       }
+      lineBuf += decoder.decode();
+      if (lineBuf.trim()) handleStreamLine(lineBuf);
 
       const fin = finalEvt || { ok: false, rc: 1, lane_id: metaInfo.lane_id, provider: metaInfo.provider, instance: metaInfo.instance, duration_sec: 0 };
       setStepperPhase("done", fin.ok);
@@ -2905,17 +2977,12 @@
           <span>${fin.duration_sec}s</span>
         `;
       }
-      const bodyEl = $("pgExecBody");
-      if (bodyEl) {
-        bodyEl.innerHTML =
-          ansiToHtml(stdoutBuf || (stderrBuf ? "" : "(no output)")) +
-          (stderrBuf ? `<div class="pg-stderr">${ansiToHtml(stderrBuf)}</div>` : "");
+      if (!hasStdout && !hasStderr && stdoutEl) {
+        stdoutEl.innerHTML = `<span class="ansi-dim">(no output)</span>`;
       }
-      const combined = (stdoutBuf + (stderrBuf ? "\n" + stderrBuf : "")).trim();
-      const copyBtn = $("btnCopyPg");
-      if (copyBtn) copyBtn.onclick = () => copyText(combined, "Copied command output");
 
       state.pgSessionRuns.unshift({ cmd, ok: fin.ok, rc: fin.rc, lane_id: fin.lane_id, duration_sec: fin.duration_sec });
+      if (state.pgSessionRuns.length > 25) state.pgSessionRuns.length = 25;
       state.pgHistoryIdx = -1;
       renderPgRecent();
       await loadFleet({ silent: true });
@@ -3783,11 +3850,13 @@
     startSSE();
 
     // Visibility-aware fallback refresh when SSE isn't connected
-    setInterval(() => {
-      if (!document.hidden && !state.sse && $("authGate").hidden) {
-        loadFleet({ silent: true });
-      }
-    }, 6000);
+    if (!state.fallbackTimerId) {
+      state.fallbackTimerId = setInterval(() => {
+        if (!document.hidden && !state.sse && $("authGate").hidden) {
+          loadFleet({ silent: true });
+        }
+      }, 6000);
+    }
   }
 
   async function init() {

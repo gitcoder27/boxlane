@@ -28,6 +28,7 @@ from boxlane.paths import ensure_dirs, lock_dir
 from boxlane.security import redact, safe_key
 
 EXCLUSIVE_TAG = "[exclusive-browser]"
+_UNSET: Any = object()
 _DISPATCH_CTX = threading.local()
 
 _ORIGIN_LABELS: dict[str, str] = {
@@ -245,7 +246,7 @@ def slot_lock_path(lane_id: str, instance: str, kind: str, slot: int) -> str:
     return str(lock_dir() / fname)
 
 
-def probe_lock(path: str, flocks: dict[str, set[int]] | None = None) -> tuple[bool, dict[str, Any] | None, set[int]]:
+def probe_lock(path: str, flocks: Any = _UNSET) -> tuple[bool, dict[str, Any] | None, set[int]]:
     """Non-interfering probe: returns (is_busy, meta_if_busy, holder_pids)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -257,7 +258,7 @@ def probe_lock(path: str, flocks: dict[str, set[int]] | None = None) -> tuple[bo
             return False, None, set()
         pids: set[int] = set()
         busy = False
-        if flocks is None:
+        if flocks is _UNSET:
             flocks = read_proc_flocks()
         if flocks is not None:
             pids = set(_holders(flocks, st))
@@ -290,12 +291,12 @@ def probe_lock(path: str, flocks: dict[str, set[int]] | None = None) -> tuple[bo
         os.close(fd)
 
 
-def is_lock_busy(path: str, flocks: dict[str, set[int]] | None = None) -> bool:
+def is_lock_busy(path: str, flocks: Any = _UNSET) -> bool:
     busy, _, _ = probe_lock(path, flocks=flocks)
     return busy
 
 
-def instance_has_active_cwd(lock_paths: list[str], cwd: str | None, flocks: dict[str, set[int]] | None = None) -> bool:
+def instance_has_active_cwd(lock_paths: list[str], cwd: str | None, flocks: Any = _UNSET) -> bool:
     """Return True if any busy slot in `lock_paths` is executing a job for the same directory."""
     if not cwd:
         return False
@@ -303,7 +304,7 @@ def instance_has_active_cwd(lock_paths: list[str], cwd: str | None, flocks: dict
         norm = os.path.realpath(cwd)
     except OSError:
         norm = cwd
-    if flocks is None:
+    if flocks is _UNSET:
         flocks = read_proc_flocks()
     for path in lock_paths:
         busy, meta, _ = probe_lock(path, flocks=flocks)
@@ -553,10 +554,10 @@ def inspect_instance_slots(
     *,
     job_slots: int = 2,
     browser_slots: int = 1,
-    flocks: dict[str, set[int]] | None = None,
+    flocks: Any = _UNSET,
 ) -> dict[str, Any]:
     """Return non-interfering status of all slots for a given lane instance."""
-    if flocks is None:
+    if flocks is _UNSET:
         flocks = read_proc_flocks()
     active_jobs: list[dict[str, Any]] = []
     browser_busy = 0

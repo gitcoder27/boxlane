@@ -145,11 +145,24 @@ try {
   await page.waitForSelector('.lane-card[data-lane-id="modal-burst"]');
   assert.equal(await page.locator("#onboardingCard").isVisible(), false, "Onboarding must auto-hide once remote lane added");
 
-  // Edit existing lane via Inspector -> Edit button
+  // Edit existing lane via Inspector -> Edit button & verify Edit-mode Test connection passes lane_id
   await page.click('.lane-card[data-lane-id="modal-burst"]');
   await page.click('#laneInspector [data-insp="edit"]');
   await page.waitForSelector("#connectModal:not([hidden])");
   assert.ok((await page.locator("#modalTitle").textContent()).includes("Edit"));
+  let draftTestBody = null;
+  await page.route("**/api/lanes/test-draft", async (route) => {
+    draftTestBody = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true, latency_ms: 14, message: "Verified saved Modal credentials" }),
+    });
+  });
+  await page.click("#btnTestDraft");
+  await page.waitForFunction(() => document.querySelector("#draftTestBanner")?.textContent?.includes("Verified saved Modal credentials"));
+  assert.equal(draftTestBody?.lane_id, "modal-burst", "Edit-mode Test connection must pass lane_id");
+  await page.unroute("**/api/lanes/test-draft");
   await page.fill('input[name="lane_label"]', "Modal Burst Pool");
   await page.click('#connectForm button[type="submit"]');
   await page.waitForFunction(() => document.body.textContent.includes("Modal Burst Pool"));
@@ -183,7 +196,7 @@ try {
     return txt.includes("AUTO-OFFLOAD") && txt.includes("trailing log sink");
   });
 
-  // 4. Streaming Run Playground (NDJSON + ANSI + Stepper)
+  // 4. Streaming Run Playground (NDJSON + ANSI + Stepper + incremental 200+ line streaming)
   await page.click('button[data-tab="playground"]');
   await page.fill("#pgCmd", "echo boxlane-playwright-verified");
   await page.selectOption("#pgLane", "local");
@@ -191,6 +204,115 @@ try {
   await page.waitForFunction(() => document.querySelector("#pgResult")?.textContent?.includes("EXIT 0"));
   assert.ok((await page.locator("#pgResult").textContent()).includes("boxlane-playwright-verified"));
   assert.equal(await page.locator("#pgEmpty").isVisible(), false);
+
+  // Stream 220 lines across flushed batches and prove incremental DOM append (zero non-placeholder replacements)
+  await page.fill(
+    "#pgCmd",
+    `python3 -c 'import sys, time; [print(f"stream-line-{i:03d}", flush=True) or (time.sleep(0.015) if i % 44 == 0 else None) for i in range(1, 221)]'`
+  );
+  await page.evaluate(() => {
+    window.__pgStreamStats = { added: 0, removedNonPlaceholder: 0 };
+    const resultEl = document.getElementById("pgResult");
+    window.__pgObs = new MutationObserver((records) => {
+      for (const r of records) {
+        if (r.target && r.target.id === "pgStdout") {
+          window.__pgStreamStats.added += r.addedNodes.length;
+          for (const n of r.removedNodes) {
+            if (!(n.nodeType === 1 && n.id === "pgPlaceholder")) {
+              window.__pgStreamStats.removedNonPlaceholder += 1;
+            }
+          }
+        }
+      }
+    });
+    window.__pgObs.observe(resultEl, { childList: true, subtree: true });
+  });
+  await page.click("#btnPgRun");
+  await page.waitForFunction(() => document.querySelector("#pgResult")?.textContent?.includes("EXIT 0") && document.querySelector("#pgStdout")?.textContent?.includes("stream-line-220"));
+  const streamStats = await page.evaluate(() => {
+    window.__pgObs?.disconnect();
+    const txt = document.querySelector("#pgStdout")?.textContent || "";
+    return {
+      ...window.__pgStreamStats,
+      hasFirst: txt.includes("stream-line-001"),
+      hasLast: txt.includes("stream-line-220"),
+    };
+  });
+  assert.equal(streamStats.hasFirst, true, "First streamed line missing");
+  assert.equal(streamStats.hasLast, true, "220th streamed line missing");
+  assert.ok(streamStats.added >= 5, `Expected incremental chunk appends, got ${streamStats.added}`);
+  assert.equal(streamStats.removedNonPlaceholder, 0, `Full-buffer DOM replacement detected (${streamStats.removedNonPlaceholder} removed nodes)`);
+
+  // Click & keyboard-activate .origin-recent-row on Topology -> opens #detailModal cleanly (zero ReferenceError)
+  await page.click('button[data-tab="topology"]');
+  await page.waitForSelector(".origin-recent-row");
+  assert.equal(await page.locator(".origin-recent-row").first().evaluate((el) => el.tabIndex), 0, ".origin-recent-row must be keyboard focusable");
+  await page.locator(".origin-recent-row").first().click();
+  await page.waitForSelector("#detailModal:not([hidden])");
+  await page.click("#detailClose");
+  await page.waitForSelector("#detailModal", { state: "hidden" });
+  await page.locator(".origin-recent-row").first().focus();
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#detailModal:not([hidden])");
+  await page.click("#detailClose");
+  await page.waitForSelector("#detailModal", { state: "hidden" });
+
+  // Verify hidden -> visible tab wake reconnects dropped SSE cleanly
+  const sseTestPage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const sseErrors = [];
+  sseTestPage.on("pageerror", (e) => sseErrors.push(`pageerror: ${e.message}`));
+  sseTestPage.on("console", (msg) => {
+    if (msg.type() === "error") sseErrors.push(`console.error: ${msg.text()}`);
+  });
+  let sseReqCount = 0;
+  await sseTestPage.route("**/api/stream", async (route) => {
+    sseReqCount += 1;
+    // Close cleanly with HTTP 200 SSE frame so EventSource fires onerror cleanly without console.error
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream; charset=utf-8",
+      body: ": ok\n\n",
+    });
+  });
+  await sseTestPage.addInitScript(() => {
+    let hidden = true;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    window.__setTabHidden = (v) => {
+      hidden = Boolean(v);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+  });
+  await sseTestPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await sseTestPage.waitForSelector(".lane-card");
+  await sseTestPage.waitForTimeout(250);
+  const countBeforeWake = sseReqCount;
+  assert.ok(countBeforeWake >= 1, "Initial SSE connection should have started");
+  await sseTestPage.evaluate(() => window.__setTabHidden(false));
+  await sseTestPage.waitForTimeout(250);
+  assert.ok(sseReqCount > countBeforeWake, `Expected SSE reconnect on visibilitychange (before=${countBeforeWake}, after=${sseReqCount})`);
+  assert.deepEqual(sseErrors, [], `SSE reconnect test errors: ${sseErrors.join("; ")}`);
+  await sseTestPage.close();
+
+  // Verify Playground 401 triggers showAuthGate()
+  const authTestPage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const authPageErrors = [];
+  authTestPage.on("pageerror", (e) => authPageErrors.push(`pageerror: ${e.message}`));
+  await authTestPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await authTestPage.waitForSelector(".lane-card");
+  await authTestPage.click('button[data-tab="playground"]');
+  await authTestPage.fill("#pgCmd", "echo auth-check");
+  await authTestPage.route("**/api/run/stream", async (route) => {
+    await route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: false, error: "authentication required" }),
+    });
+  });
+  await authTestPage.click("#btnPgRun");
+  await authTestPage.waitForSelector("#authGate:not([hidden])");
+  assert.equal(await authTestPage.locator("#appShell").isHidden(), true, "App shell must hide when 401 triggers authGate");
+  assert.deepEqual(authPageErrors, [], `Auth 401 pageerrors: ${authPageErrors.join("; ")}`);
+  await authTestPage.close();
 
   // 5. Dispatch History: verify SVG timeline, ZERO fake `pinned to local` pills, Detail Drawer
   await page.click('button[data-tab="history"]');
@@ -233,11 +355,15 @@ try {
 
   await page.screenshot({ path: path.join(OUT_DIR, "topology.png") });
 
-  // Verify Process X-Ray inspector when clicking an active origin card
+  // Verify Process X-Ray inspector when clicking an active origin card & Recent arrivals drawer
   await page.click(".origin-card.is-live:first-child");
   await page.waitForFunction(() => document.querySelector("#laneInspector")?.textContent?.includes("End-to-end offload trace"));
   await page.click('#laneInspector [data-xray="back"]');
   await page.waitForFunction(() => document.querySelector("#laneInspector")?.textContent?.includes("Telemetry and capacity"));
+  await page.locator(".origin-recent-row").first().click();
+  await page.waitForSelector("#detailModal:not([hidden])");
+  await page.click("#detailClose");
+  await page.waitForSelector("#detailModal", { state: "hidden" });
 
   await page.click("#btnThemeToggle");
   await page.waitForTimeout(220);

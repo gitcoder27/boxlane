@@ -293,3 +293,120 @@ def test_fleet_snapshot_partial_vs_full_degradation(tmp_path: pathlib.Path):
     card3 = next(c for c in snap3["lanes"] if c["id"] == "e2b-pool")
     assert card3["state"] == "degraded"
 
+
+def test_fleet_snapshot_10_lane_io_memoization_and_scenario_equivalence(tmp_path: pathlib.Path, monkeypatch):
+    from boxlane import ledger, security, slots
+    from boxlane.providers import codespaces as cs_mod, freestyle as fs_mod, instabox as ib_mod
+
+    lanes = [
+        {"id": "instabox-1", "provider": "instabox", "enabled": True, "box": "ib-1", "supports_docker": True, "supports_browser": True, "max_timeout_sec": 600, "job_slots": 2, "browser_slots": 1},
+        {"id": "instabox-2", "provider": "instabox", "enabled": True, "box": "ib-2", "supports_docker": True, "supports_browser": True, "max_timeout_sec": 600, "job_slots": 2, "browser_slots": 1},
+        {"id": "modal", "provider": "modal", "enabled": True, "supports_docker": False, "supports_browser": True, "max_timeout_sec": 840, "job_slots": 8, "browser_slots": 8, "local_budget_usd_per_profile": 25.0},
+        {"id": "freestyle", "provider": "freestyle", "enabled": True, "vms": ["fs-1", "fs-2"], "supports_docker": True, "supports_browser": True, "max_timeout_sec": 1200, "job_slots": 2, "browser_slots": 1, "monthly_vcpu_hrs_cap": 180.0, "docker_reserve_vcpu_hrs": 20.0},
+        {"id": "simular", "provider": "simular", "enabled": True, "box": "main", "supports_docker": False, "supports_browser": True, "max_timeout_sec": 1200, "job_slots": 2, "browser_slots": 1},
+        {"id": "codespaces", "provider": "codespaces", "enabled": True, "repo": "org/dev", "supports_docker": True, "supports_browser": True, "max_timeout_sec": 1800, "job_slots": 2, "browser_slots": 1},
+        {"id": "altare", "provider": "altare", "enabled": True, "host": "node.altare.sh", "user": "root", "supports_docker": False, "supports_browser": False, "max_timeout_sec": 600, "job_slots": 1, "browser_slots": 0},
+        {"id": "e2b", "provider": "e2b", "enabled": True, "sandboxes": ["sb-1", "sb-2"], "supports_docker": False, "supports_browser": True, "max_timeout_sec": 1800, "job_slots": 2, "browser_slots": 1},
+        {"id": "daytona", "provider": "daytona", "enabled": True, "sandbox": "dt-1", "supports_docker": False, "supports_browser": True, "max_timeout_sec": 1200, "job_slots": 2, "browser_slots": 1},
+        {"id": "local", "provider": "local", "enabled": True, "supports_docker": True, "supports_browser": True, "max_timeout_sec": 900, "job_slots": 2, "browser_slots": 1, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+    ]
+    config.save_config({"version": 1, "lanes": lanes})
+
+    # Configure all 10 lanes so every lane exercises readiness, health, slots, and budget paths
+    monkeypatch.setattr(ib_mod, "_instabox_bin", lambda: "/usr/bin/instabox")
+    monkeypatch.setattr(fs_mod, "_freestyle_bin", lambda: "/usr/bin/freestyle")
+    monkeypatch.setattr(cs_mod, "_gh_bin", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(get_driver("instabox"), "_get_info", lambda lane, **kw: ({"remaining_minutes": 45}, ""))
+    security.save_credentials("modal-modal", {"token_id": "ak-123456", "token_secret": "as-123456"})
+    security.save_credentials("freestyle-freestyle", {"api_key": "fs_123456"})
+    security.save_credentials("simular-simular", {"api_key": "sbx_123456"})
+    security.save_credentials("e2b-e2b", {"api_key": "e2b_123456"})
+    security.save_credentials("daytona-daytona", {"api_key": "dtn_123456"})
+
+    # Put freestyle in its Docker-only reserve band (165 of 180 vCPU-hrs) and trip instabox-1
+    # so simulation cascades across multiple lanes and exercises Freestyle's Docker reserve branch.
+    ledger.record_usage("freestyle", {"vm": "fs-1", "vcpu_hrs": 165.0})
+    health.record("instabox:instabox-1:ib-1", False, reason="cooldown", fail_ttl=60.0)
+
+    counts = {"flocks": 0, "health": 0, "usage": 0}
+    orig_flocks = slots.read_proc_flocks
+    orig_health = health._load_unlocked
+    orig_usage = ledger.sum_usage
+
+    def _spy_flocks():
+        counts["flocks"] += 1
+        return orig_flocks()
+
+    def _spy_health():
+        counts["health"] += 1
+        return orig_health()
+
+    def _spy_usage(*args, **kwargs):
+        counts["usage"] += 1
+        return orig_usage(*args, **kwargs)
+
+    monkeypatch.setattr(slots, "read_proc_flocks", _spy_flocks)
+    monkeypatch.setattr(health, "_load_unlocked", _spy_health)
+    monkeypatch.setattr(ledger, "sum_usage", _spy_usage)
+
+    # 1. Measure memoized fleet_snapshot()
+    snap = router.fleet_snapshot()
+    memo_counts = dict(counts)
+
+    # 2. Measure unmemoized baseline (lane-card check_ready + 5 unmemoized simulate_route calls)
+    counts = {"flocks": 0, "health": 0, "usage": 0}
+    orig_flocks()
+    counts["flocks"] += 1
+    orig_health()
+    counts["health"] += 1
+    for lane in lanes:
+        drv = get_driver(lane["provider"])
+        drv.budget_status(lane)
+        router._call_check_ready(drv, lane, is_browser=False, uses_docker=False, cwd="", non_blocking=True)
+    unmemo_scenarios = {
+        "job": router.simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=300, non_blocking=True),
+        "browser": router.simulate_route(lanes, is_browser=True, uses_docker=False, timeout_sec=300, non_blocking=True),
+        "docker": router.simulate_route(lanes, is_browser=False, uses_docker=True, timeout_sec=300, non_blocking=True),
+        "long": router.simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=720, non_blocking=True),
+        "xlong": router.simulate_route(lanes, is_browser=False, uses_docker=False, timeout_sec=1000, non_blocking=True),
+    }
+    unmemo_counts = dict(counts)
+
+    # Memoized snapshot must match unmemoized simulate_route decisions on every scenario
+    import re
+
+    def _norm_scen(s: dict) -> dict:
+        return {
+            **s,
+            "skipped": [
+                {**x, "reason": re.sub(r"\(cooldown \d+s\)", "(cooldown Xs)", str(x.get("reason", "")))}
+                for x in s.get("skipped", [])
+            ],
+        }
+
+    assert {k: _norm_scen(v) for k, v in snap["scenarios"].items()} == {k: _norm_scen(v) for k, v in unmemo_scenarios.items()}
+    assert snap["scenarios"]["job"]["selected_lane"] == "instabox-2"
+    assert snap["scenarios"]["xlong"]["selected_lane"] == "simular"
+    # Freestyle is in Docker reserve: skipped for non-docker xlong, but usable for docker when instabox-2 is busy
+    lease_ib2 = slots.try_acquire_slot(
+        lane_id="instabox-2", provider="instabox", instance="ib-2", is_browser=True,
+        job_slots=2, browser_slots=1, cwd=str(tmp_path), cmd="playwright test",
+    )
+    assert lease_ib2 is not None
+    try:
+        snap_docker = router.fleet_snapshot()
+        assert snap_docker["scenarios"]["docker"]["selected_lane"] == "freestyle"
+    finally:
+        lease_ib2.release()
+
+    # I/O amplification guarantees:
+    assert memo_counts["flocks"] <= 2, f"expected <=2 read_proc_flocks calls, got {memo_counts['flocks']}"
+    assert unmemo_counts["flocks"] >= 14
+    assert memo_counts["health"] == 1, f"expected 1 health._load_unlocked call, got {memo_counts['health']}"
+    assert unmemo_counts["health"] >= 14
+    combined_memo = memo_counts["health"] + memo_counts["usage"]
+    combined_unmemo = unmemo_counts["health"] + unmemo_counts["usage"]
+    reduction = 1.0 - (combined_memo / combined_unmemo)
+    assert reduction > 0.70, f"expected >70% reduction in health+usage reads, got {reduction:.1%} ({memo_counts} vs {unmemo_counts})"
+
+
