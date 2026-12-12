@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -46,13 +47,29 @@ def slugify_project(workdir: pathlib.Path) -> str:
     return f"{base[:36]}-{short_hash}"
 
 
+def _has_git_ancestor(workdir: pathlib.Path) -> bool:
+    cur = workdir.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return True
+    return False
+
+
+def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
 def collect_workspace_files(workdir: pathlib.Path, extra_includes: list[str] | None = None) -> list[str]:
     """Return relative file paths to sync (git-aware when inside a repo, excluding heavy caches)."""
     rels: list[str] = []
     seen: set[str] = set()
     used_git = False
+    workdir_res = workdir.resolve()
 
-    if (workdir / ".git").exists():
+    if _has_git_ancestor(workdir_res) or os.environ.get("GIT_DIR"):
         try:
             proc = subprocess.run(
                 ["git", "-C", str(workdir), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -60,7 +77,7 @@ def collect_workspace_files(workdir: pathlib.Path, extra_includes: list[str] | N
                 timeout=20,
                 check=False,
             )
-            if proc.returncode == 0:
+            if proc.returncode == 0 and isinstance(proc.stdout, (bytes, bytearray)):
                 used_git = True
                 for raw in proc.stdout.split(b"\0"):
                     if not raw:
@@ -78,28 +95,67 @@ def collect_workspace_files(workdir: pathlib.Path, extra_includes: list[str] | N
             used_git = False
 
     if not used_git:
-        for root, dirs, files in os.walk(workdir):
-            dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
-            rel_root = pathlib.Path(root).relative_to(workdir)
+        for root, dirs, files in os.walk(workdir_res):
+            dirs[:] = [
+                d for d in dirs
+                if d not in EXCLUDED_DIRS and not (pathlib.Path(root) / d).is_symlink()
+            ]
+            rel_root = pathlib.Path(root).relative_to(workdir_res)
             for fname in files:
+                fpath = pathlib.Path(root) / fname
+                if fpath.is_symlink():
+                    if not _is_within(fpath, workdir_res):
+                        continue
+                elif not fpath.is_file():
+                    continue
                 rel = str(rel_root / fname) if str(rel_root) != "." else fname
                 if rel not in seen:
                     seen.add(rel)
                     rels.append(rel)
 
     for inc in extra_includes or []:
-        inc_clean = inc.strip().lstrip("./")
-        if not inc_clean:
+        inc_clean = inc.strip()
+        while inc_clean.startswith("./"):
+            inc_clean = inc_clean[2:]
+        inc_clean = inc_clean.rstrip("/")
+        if not inc_clean or inc_clean == ".":
             continue
         target = workdir / inc_clean
-        if target.is_file() or target.is_symlink():
-            if inc_clean not in seen:
-                seen.add(inc_clean)
-                rels.append(inc_clean)
-        elif target.is_dir():
-            for root, _dirs, files in os.walk(target):
-                rel_root = pathlib.Path(root).relative_to(workdir)
+        try:
+            target_res = target.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not target_res.is_relative_to(workdir_res):
+            continue
+        if target.is_symlink():
+            try:
+                link_parent_res = target.parent.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if not link_parent_res.is_relative_to(workdir_res):
+                continue
+            rel = str((link_parent_res / target.name).relative_to(workdir_res))
+            if rel not in seen:
+                seen.add(rel)
+                rels.append(rel)
+        elif target_res.is_file():
+            rel = str(target_res.relative_to(workdir_res))
+            if rel not in seen:
+                seen.add(rel)
+                rels.append(rel)
+        elif target_res.is_dir():
+            if target_res == workdir_res:
+                continue
+            for root, dirs, files in os.walk(target_res):
+                dirs[:] = [d for d in dirs if not (pathlib.Path(root) / d).is_symlink()]
+                rel_root = pathlib.Path(root).relative_to(workdir_res)
                 for fname in files:
+                    fpath = pathlib.Path(root) / fname
+                    if fpath.is_symlink():
+                        if not _is_within(fpath, workdir_res):
+                            continue
+                    elif not fpath.is_file():
+                        continue
                     rel = str(rel_root / fname)
                     if rel not in seen:
                         seen.add(rel)
@@ -210,26 +266,28 @@ if [ -f package.json ]; then
       npm ci || npm install
     else
       npm install
-    fi
-    printf '%s' "$_bl_lock_hash" > .boxlane-node-hash
+    fi && printf '%s' "$_bl_lock_hash" > .boxlane-node-hash
   fi
 fi
 if [ -f pyproject.toml ] || [ -f requirements.txt ]; then
   _bl_py_hash=$(cat pyproject.toml uv.lock requirements.txt 2>/dev/null | sha256sum | awk '{{print $1}}')
   if [ "$_bl_force" = "1" ] || [ ! -d .venv ] || [ "$(cat .boxlane-py-hash 2>/dev/null || true)" != "$_bl_py_hash" ]; then
     if command -v uv >/dev/null 2>&1; then
-      if [ -f uv.lock ]; then uv sync --frozen || uv sync
-      elif [ -f pyproject.toml ]; then uv venv -q .venv && uv pip install --python .venv/bin/python -e . || true
-      elif [ -f requirements.txt ]; then uv venv -q .venv && uv pip install --python .venv/bin/python -r requirements.txt || true
-      fi
+      if [ -f uv.lock ]; then
+        uv sync --frozen || uv sync
+      elif [ -f pyproject.toml ]; then
+        uv venv -q .venv && uv pip install --python .venv/bin/python -e .
+      elif [ -f requirements.txt ]; then
+        uv venv -q .venv && uv pip install --python .venv/bin/python -r requirements.txt
+      fi && printf '%s' "$_bl_py_hash" > .boxlane-py-hash
     fi
-    printf '%s' "$_bl_py_hash" > .boxlane-py-hash
   fi
   if [ -d .venv/bin ]; then export PATH="$PWD/.venv/bin:$PATH"; fi
 fi
 """.strip()
         )
 
+    lines.append("set +u +o pipefail")
     lines.append(user_cmd)
     return "\n".join(lines) + "\n"
 
@@ -251,14 +309,16 @@ def parse_pull_specs(pull_args: list[str] | None) -> list[tuple[str, str]]:
 
 def build_pull_pack_cmd(remote_dir: str, specs: list[tuple[str, str]], *, base64_output: bool = False) -> str:
     """Build a POSIX shell command that archives requested remote paths into a tar.gz (optionally base64-encoded)."""
+    setup = "_ptmp=''; trap 'if [ -n \"$_ptmp\" ]; then rm -rf \"$_ptmp\"; fi' EXIT"
     parts = [f"cd {shlex.quote(remote_dir)}", "_ptmp=$(mktemp -d)"]
     for idx, (remote_rel, _) in enumerate(specs):
-        parts.append(f"if [ -e {shlex.quote(remote_rel)} ]; then cp -a {shlex.quote(remote_rel)} \"$_ptmp/pull_{idx}\"; fi")
+        q_rel = shlex.quote(remote_rel)
+        parts.append(f"if [ -e {q_rel} ]; then cp -a {q_rel} \"$_ptmp/pull_{idx}\"; fi")
     if base64_output:
-        parts.append("tar -czf - -C \"$_ptmp\" . | base64 -w 0; rc=$?; rm -rf \"$_ptmp\"; exit $rc")
+        parts.append("tar -czf - -C \"$_ptmp\" . | base64 | tr -d '\\r\\n'")
     else:
-        parts.append("tar -czf - -C \"$_ptmp\" .; rc=$?; rm -rf \"$_ptmp\"; exit $rc")
-    return " && ".join(parts[:-1]) + "; " + parts[-1]
+        parts.append("tar -czf - -C \"$_ptmp\" .")
+    return f"( {setup}; " + " && ".join(parts) + " )"
 
 
 def unpack_pull_base64(b64_text: str, dest_root: pathlib.Path, specs: list[tuple[str, str]]) -> int:
@@ -287,26 +347,36 @@ def unpack_pull_tar(tar_bytes: bytes, dest_root: pathlib.Path, specs: list[tuple
                 mpath = pathlib.Path(member.name)
                 if mpath.is_absolute() or ".." in mpath.parts:
                     continue
-                tf.extract(member, path=tmp, filter="data")
+                try:
+                    tf.extract(member, path=tmp, filter="data")
+                except tarfile.FilterError:
+                    continue
         for idx, (_remote_rel, local_dst) in enumerate(specs):
             src = tmp / f"pull_{idx}"
-            if not src.exists():
+            if src.is_symlink() or not src.exists():
                 continue
             dst = pathlib.Path(local_dst)
             if not dst.is_absolute():
                 dst = dest_root / dst
             if src.is_dir():
                 dst.mkdir(parents=True, exist_ok=True)
-                for root, _dirs, files in os.walk(src):
+                for root, dirs, files in os.walk(src):
+                    dirs[:] = [d for d in dirs if not (pathlib.Path(root) / d).is_symlink()]
                     rel_root = pathlib.Path(root).relative_to(src)
                     (dst / rel_root).mkdir(parents=True, exist_ok=True)
                     for fname in files:
                         sfile = pathlib.Path(root) / fname
+                        if sfile.is_symlink() or not sfile.is_file():
+                            continue
                         dfile = dst / rel_root / fname
-                        dfile.write_bytes(sfile.read_bytes())
+                        if dfile.is_symlink():
+                            dfile.unlink()
+                        shutil.copyfile(sfile, dfile)
                         extracted += 1
-            else:
+            elif src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(src.read_bytes())
+                if dst.is_symlink():
+                    dst.unlink()
+                shutil.copyfile(src, dst)
                 extracted += 1
     return extracted

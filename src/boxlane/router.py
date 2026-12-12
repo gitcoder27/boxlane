@@ -343,26 +343,35 @@ def simulate_route(
     timeout_sec: int = 300,
     cwd: str = "",
     pin_lane: str | None = None,
+    allow_local: bool = True,
     non_blocking: bool = False,
     _snapshot_memo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dry-run routing decision for a workload scenario (used by CLI & live topology UI)."""
     skipped: list[dict[str, Any]] = []
-    for idx, lane in enumerate(lanes, start=1):
+    last_reason = "no eligible lane available"
+    pin_missing = bool(pin_lane) and not any(l.get("id") == pin_lane for l in lanes)
+    if pin_missing:
+        last_reason = f"lane '{pin_lane}' not found"
+
+    for idx, lane in enumerate([] if pin_missing else lanes, start=1):
         why = lane_skip_reason(
             lane,
             is_browser=is_browser,
             uses_docker=uses_docker,
             timeout_sec=timeout_sec,
+            allow_local=allow_local,
             pin_lane=pin_lane,
         )
         if why:
-            if not pin_lane:
+            if not pin_lane or lane["id"] == pin_lane:
                 skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": why})
+                last_reason = f"{lane['id']}: {why}"
             continue
         drv = get_driver(lane["provider"])
         if drv is None:
             skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": "unknown driver"})
+            last_reason = f"{lane['id']}: unknown driver"
             continue
         ready, reason, inst = _check_lane_ready_memoized(
             drv,
@@ -381,8 +390,10 @@ def simulate_route(
                 "instance": inst,
                 "skipped": skipped,
                 "pinned": bool(pin_lane),
+                "reason": "",
             }
         skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": reason})
+        last_reason = f"{lane['id']}: {reason}"
 
     return {
         "selected_lane": None,
@@ -391,6 +402,7 @@ def simulate_route(
         "instance": None,
         "skipped": skipped,
         "pinned": bool(pin_lane),
+        "reason": last_reason,
     }
 
 
@@ -406,10 +418,16 @@ def _pick_untried_instance(
     """Pick the first healthy, slot-available candidate from `remaining` untried instances."""
     provider = str(lane.get("provider") or "")
     lane_id = str(lane.get("id") or "")
+    h_lane_ok, _ = health.check(f"{provider}:{lane_id}")
+    if not h_lane_ok:
+        return None
     if provider == "modal":
         cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
         max_slots = drv._max_slots(lane) if hasattr(drv, "_max_slots") else int(lane.get("job_slots", 8))
         for cand in remaining:
+            h_ok, _ = health.check(f"modal:{lane_id}:{cand}")
+            if not h_ok:
+                continue
             used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=cand)
             if used >= cap_per:
                 continue
@@ -562,10 +580,35 @@ def dispatch(
                 break
 
             if res.infra_error:
-                skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": res.reason or "infra error"})
-                last_reason = f"{lane['id']}: {res.reason or 'infra error'}"
+                failed_inst = res.instance or candidate or ""
+                err_msg = res.reason or "infra error"
+                skip_reason = f"{failed_inst}: {err_msg}" if (len(all_instances) > 1 and failed_inst) else err_msg
+                skipped.append({"stage": idx, "lane_id": lane["id"], "provider": lane["provider"], "reason": skip_reason})
+                last_reason = f"{lane['id']}: {skip_reason}"
+                remaining = [i for i in all_instances if i not in tried_instances]
+                next_candidate = (
+                    _pick_untried_instance(
+                        drv,
+                        lane,
+                        remaining,
+                        is_browser=is_browser,
+                        uses_docker=uses_docker,
+                        cwd=str(req.workdir),
+                    )
+                    if remaining
+                    else None
+                )
+                if next_candidate:
+                    if verbose and not req.capture_output:
+                        sys.stderr.write(
+                            f"[boxlane] lane `{lane['id']}` instance `{failed_inst}` failed ({err_msg}); "
+                            f"retrying sibling `{next_candidate}`...\n"
+                        )
+                        sys.stderr.flush()
+                    candidate = next_candidate
+                    continue
                 if verbose and not req.capture_output:
-                    sys.stderr.write(f"[boxlane] lane `{lane['id']}` failed ({res.reason}); cascading to next lane...\n")
+                    sys.stderr.write(f"[boxlane] lane `{lane['id']}` failed ({err_msg}); cascading to next lane...\n")
                     sys.stderr.flush()
                 break
 

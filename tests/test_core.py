@@ -521,3 +521,346 @@ def test_slots_parse_cwd_origin_summarize_command_and_live_ipv6_kill(monkeypatch
     assert ok_self is False and "PID" in msg_self
     assert len(killed) == 1
 
+
+def test_sync_monorepo_gitignore_and_include_containment(tmp_path: pathlib.Path):
+    import subprocess
+
+    # 1. Monorepo subdirectory respects parent .git / .gitignore and excludes .env secrets
+    repo = tmp_path / "monorepo"
+    web = repo / "packages" / "web"
+    (web / "src").mkdir(parents=True)
+    (web / "certs").mkdir(parents=True)
+    (web / "node_modules" / "pkg").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    (repo / ".gitignore").write_text(".env\n.env.local\n*.pem\n", encoding="utf-8")
+    (web / "src" / "index.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (web / "src" / "extra.ts").write_text("export const b = 2;\n", encoding="utf-8")
+    (web / ".env").write_text("SECRET_TOKEN=supersecret\n", encoding="utf-8")
+    (web / ".env.local").write_text("LOCAL_SECRET=123\n", encoding="utf-8")
+    (web / "certs" / "priv.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (web / "node_modules" / "pkg" / "index.js").write_text("heavy\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "packages/web/src/index.ts"], check=True)
+
+    assert not (web / ".git").exists()
+    files = sync.collect_workspace_files(web)
+    assert "src/index.ts" in files
+    assert "src/extra.ts" in files
+    assert ".env" not in files
+    assert ".env.local" not in files
+    assert "certs/priv.pem" not in files
+    assert all("node_modules" not in f for f in files)
+
+    # Explicit --include .env or ./.env inside workdir is preserved without stripping leading dot
+    files_with_env = sync.collect_workspace_files(web, extra_includes=["./.env"])
+    assert ".env" in files_with_env
+
+    # 2. Path traversal and symlink escape rejection in both os.walk and extra_includes
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "leak.txt").write_text("LEAK\n", encoding="utf-8")
+
+    proj = tmp_path / "standalone"
+    (proj / "src").mkdir(parents=True)
+    (proj / "dist").mkdir(parents=True)
+    (proj / "src" / "app.ts").write_text("ok\n", encoding="utf-8")
+    (proj / "dist" / "bundle.js").write_text("bundle\n", encoding="utf-8")
+    (proj / "escape_file").symlink_to(outside_secret)
+    (proj / "escape_dir").symlink_to(outside_dir)
+    (proj / "dist" / "inner_escape").symlink_to(outside_secret)
+    (proj / "safe_link").symlink_to(proj / "src" / "app.ts")
+
+    collected = sync.collect_workspace_files(
+        proj,
+        extra_includes=[
+            "../outside_secret.txt",
+            "/etc/hosts",
+            "src/../../outside_secret.txt",
+            "escape_file",
+            "escape_dir",
+            "dist",
+        ],
+    )
+    assert "src/app.ts" in collected
+    assert "safe_link" in collected
+    assert "dist/bundle.js" in collected
+    assert "escape_file" not in collected
+    assert "escape_dir" not in collected
+    assert "dist/inner_escape" not in collected
+    assert all("outside" not in f and "hosts" not in f and ".." not in pathlib.Path(f).parts for f in collected)
+
+
+def test_build_remote_exec_script_conditional_hashes_and_unset_vars(tmp_path: pathlib.Path):
+    import subprocess
+
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    (remote_dir / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    (remote_dir / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+    (remote_dir / "pyproject.toml").write_text('[project]\nname="demo"\n', encoding="utf-8")
+    (remote_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    # Place fake shims in isolated $HOME/.local/bin so they precede system binaries
+    fake_bin = pathlib.Path(os.environ["HOME"]) / ".local" / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    npm_shim = fake_bin / "npm"
+    uv_shim = fake_bin / "uv"
+
+    # 1. Failing npm & uv must NOT write .boxlane-node-hash or .boxlane-py-hash,
+    #    and user_cmd referencing an unset variable + pipeline must exit 0 (set +u +o pipefail).
+    npm_shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    npm_shim.chmod(0o755)
+    uv_shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    uv_shim.chmod(0o755)
+
+    script_fail = sync.build_remote_exec_script(
+        str(remote_dir),
+        'false | true; echo "unset=$UNSET_TEST_VAR"',
+        install_mode="auto",
+        cache_root=str(tmp_path / "caches"),
+    )
+    assert "set +u +o pipefail" in script_fail
+    env = dict(os.environ)
+    env.pop("UNSET_TEST_VAR", None)
+    p_fail = subprocess.run(["bash", "-s"], input=script_fail, text=True, capture_output=True, env=env, check=False)
+    assert p_fail.returncode == 0, p_fail.stderr
+    assert "unset=" in p_fail.stdout
+    assert "unbound variable" not in p_fail.stderr
+    assert not (remote_dir / ".boxlane-node-hash").exists()
+    assert not (remote_dir / ".boxlane-py-hash").exists()
+
+    # 2. Failing uv with pyproject.toml (no uv.lock) and requirements.txt must also NOT write .boxlane-py-hash
+    (remote_dir / "uv.lock").unlink()
+    p_fail2 = subprocess.run(["bash", "-s"], input=script_fail, text=True, capture_output=True, env=env, check=False)
+    assert p_fail2.returncode == 0
+    assert not (remote_dir / ".boxlane-py-hash").exists()
+
+    (remote_dir / "pyproject.toml").unlink()
+    (remote_dir / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    p_fail_req = subprocess.run(["bash", "-s"], input=script_fail, text=True, capture_output=True, env=env, check=False)
+    assert p_fail_req.returncode == 0
+    assert not (remote_dir / ".boxlane-py-hash").exists()
+
+    # 3. Missing uv (`command -v uv` fails) must NOT write .boxlane-py-hash
+    hide_uv_prelude = 'command() { if [ "${1:-}" = "-v" ] && [ "${2:-}" = "uv" ]; then return 1; fi; builtin command "$@"; }\n'
+    p_no_uv = subprocess.run(
+        ["bash", "-s"],
+        input=hide_uv_prelude + script_fail,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert p_no_uv.returncode == 0
+    assert not (remote_dir / ".boxlane-py-hash").exists()
+
+    # 4. Succeeding npm & uv DO write .boxlane-node-hash and .boxlane-py-hash
+    (remote_dir / "requirements.txt").unlink()
+    (remote_dir / "pyproject.toml").write_text('[project]\nname="demo"\n', encoding="utf-8")
+    (remote_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    npm_shim.write_text("#!/bin/sh\nmkdir -p node_modules\nexit 0\n", encoding="utf-8")
+    uv_shim.write_text("#!/bin/sh\nmkdir -p .venv/bin\nexit 0\n", encoding="utf-8")
+    p_ok = subprocess.run(["bash", "-s"], input=script_fail, text=True, capture_output=True, env=env, check=False)
+    assert p_ok.returncode == 0, p_ok.stderr
+    assert (remote_dir / ".boxlane-node-hash").is_file()
+    assert (remote_dir / ".boxlane-py-hash").is_file()
+
+
+def test_pull_pack_portable_base64_safe_failure_and_symlink_unpack(tmp_path: pathlib.Path):
+    import subprocess
+
+    # 1. Portable base64 (no GNU-only -w 0) + roundtrip unpack
+    src_dir = tmp_path / "remote_proj"
+    (src_dir / "artifacts").mkdir(parents=True)
+    (src_dir / "artifacts" / "report.txt").write_text("portable-ok\n", encoding="utf-8")
+    specs = [("artifacts", "pulled/artifacts")]
+    cmd = sync.build_pull_pack_cmd(str(src_dir), specs, base64_output=True)
+    assert "-w 0" not in cmd
+    assert "base64" in cmd
+
+    p_ok = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, check=False)
+    assert p_ok.returncode == 0, p_ok.stderr
+    dest_dir = tmp_path / "local_proj"
+    dest_dir.mkdir()
+    assert sync.unpack_pull_base64(p_ok.stdout, dest_dir, specs) == 1
+    assert (dest_dir / "pulled" / "artifacts" / "report.txt").read_text(encoding="utf-8") == "portable-ok\n"
+
+    # 2. Missing remote_dir exits non-zero cleanly without deleting anything
+    sentinel = tmp_path / "keep_me.txt"
+    sentinel.write_text("intact\n", encoding="utf-8")
+    missing_cmd = sync.build_pull_pack_cmd(str(tmp_path / "no-such-dir"), specs, base64_output=True)
+    p_miss = subprocess.run(["/bin/sh", "-c", missing_cmd], capture_output=True, text=True, check=False)
+    assert p_miss.returncode != 0
+    assert p_miss.stdout == ""
+    assert sentinel.read_text(encoding="utf-8") == "intact\n"
+
+    # 3. unpack_pull_tar skips broken, live, escaping, and top-level symlinks without crashing
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        ti_dir = tarfile.TarInfo("pull_0")
+        ti_dir.type = tarfile.DIRTYPE
+        tf.addfile(ti_dir)
+
+        ti_good = tarfile.TarInfo("pull_0/good.txt")
+        ti_good.size = 4
+        tf.addfile(ti_good, io.BytesIO(b"good"))
+
+        ti_broken = tarfile.TarInfo("pull_0/broken_link")
+        ti_broken.type = tarfile.SYMTYPE
+        ti_broken.linkname = "missing_target.txt"
+        tf.addfile(ti_broken)
+
+        ti_live = tarfile.TarInfo("pull_0/live_link")
+        ti_live.type = tarfile.SYMTYPE
+        ti_live.linkname = "good.txt"
+        tf.addfile(ti_live)
+
+        ti_escape = tarfile.TarInfo("pull_0/escape_link")
+        ti_escape.type = tarfile.SYMTYPE
+        ti_escape.linkname = "/etc/passwd"
+        tf.addfile(ti_escape)
+
+        ti_top_sym = tarfile.TarInfo("pull_1")
+        ti_top_sym.type = tarfile.SYMTYPE
+        ti_top_sym.linkname = "pull_0/good.txt"
+        tf.addfile(ti_top_sym)
+
+    out_root = tmp_path / "unpacked"
+    out_root.mkdir()
+    extracted = sync.unpack_pull_tar(buf.getvalue(), out_root, [("dir", "d"), ("file", "f.txt")])
+    assert extracted == 1
+    assert (out_root / "d" / "good.txt").read_text(encoding="utf-8") == "good"
+    assert not (out_root / "d" / "broken_link").exists()
+    assert not (out_root / "d" / "broken_link").is_symlink()
+    assert not (out_root / "d" / "live_link").exists()
+    assert not (out_root / "d" / "escape_link").exists()
+    assert not (out_root / "f.txt").exists()
+
+
+def test_ledger_excludes_provider_none_from_cloud_kpis():
+    import time
+
+    now = time.time()
+    ledger.record_event(
+        lane_id="none",
+        provider="none",
+        instance="none",
+        cmd="pytest -q",
+        cwd="/work/demo",
+        rc=125,
+        started_epoch=now - 5.0,
+        ended_epoch=now,
+    )
+
+    summary = ledger.summarize_history(range_sec=3600.0)
+    assert summary["total"] == 1
+    assert summary["cloud_runs"] == 0
+    assert summary["local_runs"] == 0
+    assert summary["unrouted_runs"] == 1
+    assert summary["offload_pct"] == 0.0
+    assert summary["local_cpu_saved_sec"] == 0.0
+    assert sum(b["cloud"] for b in summary["timeline"]) == 0
+    assert sum(b["local"] for b in summary["timeline"]) == 0
+    assert sum(b["failed"] for b in summary["timeline"]) == 1
+
+    _recent, stats = ledger.read_recent_tail(limit=8)
+    assert stats["window_runs"] == 1
+    assert stats["cloud_runs"] == 0
+    assert stats["local_runs"] == 0
+    assert stats["unrouted_runs"] == 1
+    assert stats["offload_pct"] == 0.0
+    assert stats["cpu_saved_sec"] == 0.0
+
+    # Add 1 real cloud run (10s) and 1 local run (3s); provider="none" must still never count as cloud
+    ledger.record_event(
+        lane_id="e2b-1",
+        provider="e2b",
+        instance="sb-1",
+        cmd="pytest -q",
+        cwd="/work/demo",
+        rc=0,
+        started_epoch=now - 10.0,
+        ended_epoch=now,
+    )
+    ledger.record_event(
+        lane_id="local",
+        provider="local",
+        instance="host",
+        cmd="pytest -q",
+        cwd="/work/demo",
+        rc=0,
+        started_epoch=now - 3.0,
+        ended_epoch=now,
+    )
+
+    summary2 = ledger.summarize_history(range_sec=3600.0)
+    assert summary2["total"] == 3
+    assert summary2["cloud_runs"] == 1
+    assert summary2["local_runs"] == 1
+    assert summary2["unrouted_runs"] == 1
+    assert summary2["offload_pct"] == 33.3
+    assert summary2["local_cpu_saved_sec"] == 10.0
+    assert sum(b["cloud"] for b in summary2["timeline"]) == 1
+    assert sum(b["local"] for b in summary2["timeline"]) == 1
+
+    _recent2, stats2 = ledger.read_recent_tail(limit=8)
+    assert stats2["window_runs"] == 3
+    assert stats2["cloud_runs"] == 1
+    assert stats2["local_runs"] == 1
+    assert stats2["unrouted_runs"] == 1
+    assert stats2["offload_pct"] == 33.3
+    assert stats2["cpu_saved_sec"] == 10.0
+
+
+def test_health_reset_prefix_and_tmp_cleanup(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from boxlane.paths import health_file_path
+
+    health.record("e2b:pool", False, reason="lane err", fail_ttl=60.0)
+    health.record("e2b:pool:sb-1", False, reason="sb1 err", fail_ttl=60.0)
+    health.record("e2b:pool:stale-sb", False, reason="stale err", fail_ttl=60.0)
+    health.record("e2b:pool-2:sb-1", False, reason="other lane err", fail_ttl=60.0)
+    health.record("freestyle:fs-1:vm-1", False, reason="fs err", fail_ttl=60.0)
+
+    removed = health.reset_prefix("e2b:pool:")
+    assert removed == 3
+    remaining = health.read_all()
+    assert "e2b:pool" not in remaining
+    assert "e2b:pool:sb-1" not in remaining
+    assert "e2b:pool:stale-sb" not in remaining
+    assert remaining["e2b:pool-2:sb-1"]["tripped"] is True
+    assert remaining["freestyle:fs-1:vm-1"]["tripped"] is True
+
+    # Idempotent and ignores empty/colon-only prefixes
+    assert health.reset_prefix("e2b:pool:") == 0
+    assert health.reset_prefix("") == 0
+    assert health.reset_prefix(":") == 0
+    assert set(health.read_all().keys()) == {"e2b:pool-2:sb-1", "freestyle:fs-1:vm-1"}
+
+    # Failed os.replace must clean up thread-unique .tmp file
+    hpath = health_file_path()
+    monkeypatch.setattr(os, "replace", lambda _src, _dst: (_ for _ in ()).throw(OSError("disk full")))
+    health.record("ssh:fail-tmp", False, reason="boom", fail_ttl=60.0)
+    leftover_tmps = list(hpath.parent.glob("*.tmp"))
+    assert leftover_tmps == []
+    monkeypatch.undo()
+
+    # Concurrent multi-threaded writes produce valid JSON and zero leftover .tmp files
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def _writer(i: int) -> None:
+        barrier.wait()
+        health.record(f"ssh:lane-{i}", False, reason=f"err-{i}", fail_ttl=60.0)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_writer, range(workers)))
+
+    state = health.read_all()
+    for i in range(workers):
+        assert state[f"ssh:lane-{i}"]["tripped"] is True
+    assert list(hpath.parent.glob("*.tmp")) == []
+
+

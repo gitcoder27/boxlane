@@ -440,3 +440,199 @@ def test_fleet_snapshot_10_lane_io_memoization_and_scenario_equivalence(tmp_path
     assert reduction > 0.70, f"expected >70% reduction in health+usage reads, got {reduction:.1%} ({memo_counts} vs {unmemo_counts})"
 
 
+def test_dispatch_infra_error_retries_healthy_sibling_before_cascading(tmp_path: pathlib.Path, monkeypatch):
+    from boxlane import security
+
+    # 1. E2B 2-instance pool: sb-1 fails with infra_error -> retries healthy sibling sb-2 without cascading
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {"id": "e2b-pool", "provider": "e2b", "enabled": True, "sandboxes": ["sb-1", "sb-2"], "supports_browser": True, "supports_docker": False, "max_timeout_sec": 1800},
+            {"id": "local", "provider": "local", "enabled": True, "supports_browser": True, "supports_docker": True, "max_timeout_sec": 900, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+        ],
+    })
+    security.save_credentials("e2b-e2b-pool", {"api_key": "e2b_test_123456789"})
+    e2b_drv = get_driver("e2b")
+
+    attempts: list[str | None] = []
+
+    def fake_e2b_first_infra_fail(lane, req, instance=None):
+        attempts.append(instance)
+        if instance == "sb-1":
+            health.record(f"e2b:{lane['id']}:sb-1", False, reason="sandbox timeout", fail_ttl=60.0)
+            return RunResult(
+                rc=health.EXIT_INFRA_UNAVAILABLE,
+                lane_id=lane["id"],
+                provider="e2b",
+                instance="sb-1",
+                duration_sec=0.05,
+                infra_error=True,
+                reason="sandbox timeout",
+            )
+        return RunResult(
+            rc=0,
+            lane_id=lane["id"],
+            provider="e2b",
+            instance=str(instance),
+            duration_sec=0.1,
+            stdout="ok-from-sibling-sb2",
+        )
+
+    monkeypatch.setattr(e2b_drv, "run", fake_e2b_first_infra_fail)
+    res = router.dispatch(RunRequest(cmd="echo hi", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res.rc == 0
+    assert res.lane_id == "e2b-pool"
+    assert res.instance == "sb-2"
+    assert res.stdout == "ok-from-sibling-sb2"
+    assert attempts == ["sb-1", "sb-2"]
+    assert any(s["lane_id"] == "e2b-pool" and "sb-1" in s["reason"] and "sandbox timeout" in s["reason"] for s in res.skipped)
+
+    # 2. Both siblings fail with infra_error -> tries both, records both, cascades cleanly to local
+    health.reset_prefix("e2b:e2b-pool:")
+    attempts_both: list[str | None] = []
+
+    def fake_e2b_both_fail(lane, req, instance=None):
+        attempts_both.append(instance)
+        health.record(f"e2b:{lane['id']}:{instance}", False, reason=f"{instance} unreachable", fail_ttl=60.0)
+        return RunResult(
+            rc=health.EXIT_INFRA_UNAVAILABLE,
+            lane_id=lane["id"],
+            provider="e2b",
+            instance=str(instance),
+            duration_sec=0.05,
+            infra_error=True,
+            reason=f"{instance} unreachable",
+        )
+
+    monkeypatch.setattr(e2b_drv, "run", fake_e2b_both_fail)
+    res2 = router.dispatch(RunRequest(cmd="echo cascaded-infra", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res2.rc == 0
+    assert res2.lane_id == "local"
+    assert "cascaded-infra" in res2.stdout
+    assert attempts_both == ["sb-1", "sb-2"]
+    assert any("sb-1" in s["reason"] for s in res2.skipped)
+    assert any("sb-2" in s["reason"] for s in res2.skipped)
+
+    # 3. Pre-tripped sibling sb-2 is skipped -> cascades immediately after sb-1 fails
+    health.reset_prefix("e2b:e2b-pool:")
+    health.record("e2b:e2b-pool:sb-2", False, reason="already down", fail_ttl=60.0)
+    attempts_tripped: list[str | None] = []
+
+    def fake_e2b_only_sb1(lane, req, instance=None):
+        attempts_tripped.append(instance)
+        health.record(f"e2b:{lane['id']}:{instance}", False, reason="sb1 died", fail_ttl=60.0)
+        return RunResult(
+            rc=health.EXIT_INFRA_UNAVAILABLE,
+            lane_id=lane["id"],
+            provider="e2b",
+            instance=str(instance),
+            duration_sec=0.05,
+            infra_error=True,
+            reason="sb1 died",
+        )
+
+    monkeypatch.setattr(e2b_drv, "run", fake_e2b_only_sb1)
+    res3 = router.dispatch(RunRequest(cmd="echo skip-tripped-sibling", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res3.rc == 0
+    assert res3.lane_id == "local"
+    assert attempts_tripped == ["sb-1"]
+
+    # 4. Freestyle 2-VM pool: vm-1 infra_error -> retries vm-2 before cascading
+    monkeypatch.setattr("boxlane.providers.freestyle._freestyle_bin", lambda: "/usr/local/bin/freestyle")
+    config.save_config({
+        "version": 1,
+        "lanes": [
+            {"id": "fs-pool", "provider": "freestyle", "enabled": True, "vms": ["vm-1", "vm-2"], "supports_browser": True, "supports_docker": True, "max_timeout_sec": 1200},
+            {"id": "local", "provider": "local", "enabled": True, "supports_browser": True, "supports_docker": True, "max_timeout_sec": 900, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+        ],
+    })
+    security.save_credentials("freestyle-fs-pool", {"api_key": "fs_test_123456789"})
+    fs_drv = get_driver("freestyle")
+    fs_attempts: list[str | None] = []
+
+    def fake_fs_failover(lane, req, instance=None):
+        fs_attempts.append(instance)
+        if instance == "vm-1":
+            health.record(f"freestyle:{lane['id']}:vm-1", False, reason="vm start timeout", fail_ttl=60.0)
+            return RunResult(
+                rc=health.EXIT_INFRA_UNAVAILABLE,
+                lane_id=lane["id"],
+                provider="freestyle",
+                instance="vm-1",
+                duration_sec=0.05,
+                infra_error=True,
+                reason="vm start timeout",
+            )
+        return RunResult(
+            rc=0,
+            lane_id=lane["id"],
+            provider="freestyle",
+            instance=str(instance),
+            duration_sec=0.1,
+            stdout="ok-from-vm2",
+        )
+
+    monkeypatch.setattr(fs_drv, "run", fake_fs_failover)
+    res_fs = router.dispatch(RunRequest(cmd="echo fs-ok", workdir=tmp_path, capture_output=True), verbose=False)
+    assert res_fs.rc == 0
+    assert res_fs.lane_id == "fs-pool"
+    assert res_fs.instance == "vm-2"
+    assert fs_attempts == ["vm-1", "vm-2"]
+
+
+def test_simulate_route_pinned_and_unroutable_reasons():
+    lanes = [
+        {"id": "ssh-disabled", "provider": "ssh", "enabled": False, "host": "10.0.0.1", "supports_browser": True, "supports_docker": True, "max_timeout_sec": 600},
+        {"id": "altare", "provider": "altare", "enabled": True, "host": "node.altare.sh", "supports_browser": False, "supports_docker": False, "max_timeout_sec": 600},
+        {"id": "modal", "provider": "modal", "enabled": True, "supports_browser": True, "supports_docker": False, "max_timeout_sec": 840},
+        {"id": "local", "provider": "local", "enabled": True, "supports_browser": True, "supports_docker": True, "max_timeout_sec": 900, "spillover_max_load": 99.0, "min_free_ram_gib": 0.05},
+    ]
+
+    # 1. Missing pinned lane
+    sim_missing = router.simulate_route(lanes, pin_lane="ghost-lane")
+    assert sim_missing["selected_lane"] is None
+    assert sim_missing["pinned"] is True
+    assert sim_missing["skipped"] == []
+    assert sim_missing["reason"] == "lane 'ghost-lane' not found"
+
+    # 2. Disabled pinned lane
+    sim_disabled = router.simulate_route(lanes, pin_lane="ssh-disabled")
+    assert sim_disabled["selected_lane"] is None
+    assert sim_disabled["pinned"] is True
+    assert sim_disabled["reason"] == "ssh-disabled: disabled"
+    assert sim_disabled["skipped"] == [
+        {"stage": 1, "lane_id": "ssh-disabled", "provider": "ssh", "reason": "disabled"}
+    ]
+
+    # 3. Incompatible pinned lane (browser on non-browser lane)
+    sim_incompat = router.simulate_route(lanes, is_browser=True, pin_lane="altare")
+    assert sim_incompat["selected_lane"] is None
+    assert sim_incompat["pinned"] is True
+    assert sim_incompat["reason"] == "altare: no browser support"
+    assert sim_incompat["skipped"] == [
+        {"stage": 2, "lane_id": "altare", "provider": "altare", "reason": "no browser support"}
+    ]
+
+    # 4. Incompatible pinned lane (timeout exceeded)
+    sim_timeout = router.simulate_route(lanes, timeout_sec=1000, pin_lane="modal")
+    assert sim_timeout["selected_lane"] is None
+    assert sim_timeout["reason"] == "modal: timeout 1000s > 840s"
+    assert sim_timeout["skipped"] == [
+        {"stage": 3, "lane_id": "modal", "provider": "modal", "reason": "timeout 1000s > 840s"}
+    ]
+
+    # 5. Successful route has empty reason
+    sim_ok = router.simulate_route(lanes, pin_lane="local")
+    assert sim_ok["selected_lane"] == "local"
+    assert sim_ok["pinned"] is True
+    assert sim_ok["reason"] == ""
+    assert sim_ok["skipped"] == []
+
+    # 6. No eligible lane with allow_local=False reports clear failure reason
+    sim_no_local = router.simulate_route(lanes, is_browser=True, uses_docker=True, allow_local=False)
+    assert sim_no_local["selected_lane"] is None
+    assert sim_no_local["reason"] == "local: local fallback disabled"
+    assert any(s["lane_id"] == "local" and s["reason"] == "local fallback disabled" for s in sim_no_local["skipped"])
+
+
+

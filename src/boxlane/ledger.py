@@ -242,6 +242,10 @@ def read_events(
     return out[: max(1, min(limit, 1000))]
 
 
+def _is_cloud_provider(provider: Any) -> bool:
+    return str(provider or "").strip().lower() not in ("", "local", "none", "unknown")
+
+
 def _build_timeline(events: list[dict[str, Any]], range_sec: float, buckets: int = 18) -> list[dict[str, Any]]:
     now = time.time()
     span = max(300.0, float(range_sec or 21600.0))
@@ -269,9 +273,10 @@ def _build_timeline(events: list[dict[str, Any]], range_sec: float, buckets: int
             cell["failed"] += 1
         if e.get("skipped"):
             cell["spillovers"] += 1
-        if str(e.get("provider") or "") == "local":
+        prov = str(e.get("provider") or "").strip().lower()
+        if prov == "local":
             cell["local"] += 1
-        else:
+        elif _is_cloud_provider(prov):
             cell["cloud"] += 1
     return slots_arr
 
@@ -309,10 +314,12 @@ def summarize_history(
     total_dur = 0.0
     cloud_runs = 0
     local_runs = 0
+    unrouted_runs = 0
     cloud_dur = 0.0
 
     for e in events:
         prov = str(e.get("provider") or "unknown")
+        prov_norm = prov.strip().lower()
         lid = str(e.get("lane_id") or prov)
         dur = float(e.get("duration_sec") or 0.0)
         by_provider[prov] += 1
@@ -325,11 +332,13 @@ def summarize_history(
         if e.get("skipped"):
             spillovers += 1
         total_dur += dur
-        if prov == "local":
+        if prov_norm == "local":
             local_runs += 1
-        else:
+        elif _is_cloud_provider(prov_norm):
             cloud_runs += 1
             cloud_dur += dur
+        else:
+            unrouted_runs += 1
 
     shares = [
         {
@@ -353,6 +362,7 @@ def summarize_history(
         "spillovers": spillovers,
         "cloud_runs": cloud_runs,
         "local_runs": local_runs,
+        "unrouted_runs": unrouted_runs,
         "offload_pct": round(100.0 * cloud_runs / total, 1) if total else 0.0,
         "local_cpu_saved_sec": round(cloud_dur, 1),
         "total_duration_sec": round(total_dur, 1),
@@ -374,6 +384,7 @@ def read_recent_tail(limit: int = 8, max_bytes: int = 262144) -> tuple[list[dict
         "window_runs": 0,
         "cloud_runs": 0,
         "local_runs": 0,
+        "unrouted_runs": 0,
         "offload_pct": None,
         "cpu_saved_sec": 0.0,
         "ok_runs": 0,
@@ -411,14 +422,27 @@ def read_recent_tail(limit: int = 8, max_bytes: int = 262144) -> tuple[list[dict
 
     now = time.time()
     recent_window = [e for e in parsed if (now - float(e.get("ts") or 0.0)) <= 21600.0] or parsed[-40:]
-    cloud_runs = sum(1 for e in recent_window if str(e.get("provider") or "") != "local")
-    local_runs = len(recent_window) - cloud_runs
-    ok_runs = sum(1 for e in recent_window if e.get("ok"))
-    cpu_saved = sum(float(e.get("duration_sec") or 0.0) for e in recent_window if str(e.get("provider") or "") != "local")
+    cloud_runs = 0
+    local_runs = 0
+    unrouted_runs = 0
+    ok_runs = 0
+    cpu_saved = 0.0
+    for e in recent_window:
+        prov_norm = str(e.get("provider") or "").strip().lower()
+        if prov_norm == "local":
+            local_runs += 1
+        elif _is_cloud_provider(prov_norm):
+            cloud_runs += 1
+            cpu_saved += float(e.get("duration_sec") or 0.0)
+        else:
+            unrouted_runs += 1
+        if e.get("ok"):
+            ok_runs += 1
     stats = {
         "window_runs": len(recent_window),
         "cloud_runs": cloud_runs,
         "local_runs": local_runs,
+        "unrouted_runs": unrouted_runs,
         "offload_pct": round(100.0 * cloud_runs / len(recent_window), 1) if recent_window else None,
         "cpu_saved_sec": round(cpu_saved, 1),
         "ok_runs": ok_runs,

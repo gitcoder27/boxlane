@@ -4,6 +4,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pathlib
+import threading
 import time
 from typing import Any
 
@@ -59,6 +61,19 @@ def check(key: str, now: float | None = None) -> tuple[bool, str]:
     return True, ""
 
 
+def _atomic_write_unlocked(hpath: pathlib.Path, data: dict[str, Any]) -> None:
+    tmp = hpath.with_name(f".{hpath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(tmp, hpath)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def record(
     key: str,
     ok: bool,
@@ -90,9 +105,7 @@ def record(
                     "fails": fails,
                     "reason": str(reason or "infra error")[:140],
                 }
-            tmp = hpath.with_name(f".{hpath.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
-            os.replace(tmp, hpath)
+            _atomic_write_unlocked(hpath, data)
         finally:
             try:
                 fcntl.flock(lfd, fcntl.LOCK_UN)
@@ -117,9 +130,7 @@ def reset(key: str | None = None) -> None:
                 data = {}
             else:
                 data.pop(key, None)
-            tmp = hpath.with_name(f".{hpath.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
-            os.replace(tmp, hpath)
+            _atomic_write_unlocked(hpath, data)
         finally:
             try:
                 fcntl.flock(lfd, fcntl.LOCK_UN)
@@ -128,3 +139,33 @@ def reset(key: str | None = None) -> None:
             os.close(lfd)
     except Exception:
         pass
+
+
+def reset_prefix(prefix: str) -> int:
+    """Atomically remove all circuit-breaker keys equal to `prefix.rstrip(':')` or starting with `prefix`."""
+    exact = (prefix or "").rstrip(":")
+    if not exact:
+        return 0
+    ensure_dirs()
+    hpath = health_file_path()
+    lpath = health_lock_path()
+    try:
+        lfd = os.open(str(lpath), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            data = _load_unlocked()
+            to_remove = [k for k in data if k == exact or k.startswith(prefix)]
+            if not to_remove:
+                return 0
+            for k in to_remove:
+                del data[k]
+            _atomic_write_unlocked(hpath, data)
+            return len(to_remove)
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lfd)
+    except Exception:
+        return 0
