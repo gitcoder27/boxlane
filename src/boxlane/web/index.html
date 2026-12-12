@@ -30,6 +30,16 @@
     </div>
   </div>
 
+  <!-- READ-ONLY BANNER (shown only in --read-only mode) -->
+  <div class="mode-banner readonly-banner" id="readOnlyBanner" hidden role="status">
+    <div class="mode-banner-inner">
+      <div class="mode-banner-copy">
+        <span class="status-dot dot-warn"></span>
+        <span><strong>Read-only mode</strong> · Live telemetry and dispatch history are active; lane edits, hook changes, and command dispatch are disabled.</span>
+      </div>
+    </div>
+  </div>
+
   <!-- OFFLINE / RECONNECTING BANNER -->
   <div class="mode-banner offline-banner" id="offlineBanner" hidden role="status" aria-live="polite">
     <div class="mode-banner-inner">
@@ -132,6 +142,12 @@
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <path d="M16.25 10a6.25 6.25 0 1 1-1.56-4.12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
               <path d="M16.25 3.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button class="btn-icon" id="btnAuthLogout" type="button" hidden title="Lock / sign out" aria-label="Sign out">
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M6.75 3.25H4.5a1.5 1.5 0 0 0-1.5 1.5v8.5a1.5 1.5 0 0 0 1.5 1.5h2.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M11.5 12.25L14.75 9L11.5 5.75M14.5 9H7.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </button>
           <button class="btn btn-primary" id="btnConnectQuick" type="button">

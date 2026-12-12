@@ -35,9 +35,19 @@
     activeRunController: null,
     lastFleetTopologySig: "",
     lastOriginsSig: "",
+    lastCatalogSig: "",
+    lastPgLanesSig: "",
+    lastPgTopoSig: "",
+    pgRouteSeq: 0,
+    pgRouteTimer: null,
     sse: null,
+    sseReconnectTimer: null,
+    sseBackoffMs: 2000,
     fallbackTimerId: null,
     offline: false,
+    readOnly: false,
+    authRequired: false,
+    authenticated: false,
     paletteIdx: 0,
     lastFocusedEl: null,
   };
@@ -350,29 +360,119 @@
     }
   }
 
-  // ---------- MODAL FOCUS & SCROLL LOCK ----------
-  function lockBodyForModal(modalEl) {
-    state.lastFocusedEl = document.activeElement;
+  // ---------- MODAL FOCUS, FOCUS TRAP & SCROLL LOCK ----------
+  const READ_ONLY_TIP = "Disabled in read-only mode";
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function getActiveModal() {
+    for (const id of ["authGate", "cmdPalette", "connectModal", "detailModal"]) {
+      const el = $(id);
+      if (el && !el.hidden) return el;
+    }
+    return null;
+  }
+
+  function getModalFocusable(modalEl) {
+    return Array.from(modalEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+      (el) => !el.hidden && el.offsetParent !== null && getComputedStyle(el).visibility !== "hidden"
+    );
+  }
+
+  function lockBodyForModal(modalEl, initialFocusEl = null) {
+    if (!modalEl) return;
+    if (modalEl.hidden) {
+      state.lastFocusedEl = document.activeElement;
+    }
     document.body.style.overflow = "hidden";
     modalEl.hidden = false;
+    const focusTarget = initialFocusEl || (modalEl.id === "detailModal" ? $("detailClose") : null);
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      try { focusTarget.focus(); } catch {}
+    }
   }
 
   function unlockBodyForModal(modalEl) {
+    if (!modalEl) return;
     modalEl.hidden = true;
     if ($("connectModal").hidden && $("detailModal").hidden && $("cmdPalette").hidden) {
       document.body.style.overflow = "";
+      const prev = state.lastFocusedEl;
+      state.lastFocusedEl = null;
+      if (prev && prev.isConnected && typeof prev.focus === "function") {
+        try { prev.focus(); } catch {}
+      }
     }
-    if (state.lastFocusedEl && typeof state.lastFocusedEl.focus === "function") {
-      try { state.lastFocusedEl.focus(); } catch {}
+  }
+
+  // ---------- MODE FLAGS (READ-ONLY & AUTH) ----------
+  function setReadOnlyControl(el, readOnly, tip = READ_ONLY_TIP) {
+    if (!el) return;
+    if (el.dataset.origTitle === undefined) {
+      el.dataset.origTitle = el.getAttribute("title") || "";
+    }
+    el.disabled = Boolean(readOnly);
+    if (readOnly) {
+      el.setAttribute("title", tip);
+    } else if (el.dataset.origTitle) {
+      el.setAttribute("title", el.dataset.origTitle);
+    } else {
+      el.removeAttribute("title");
+    }
+  }
+
+  function applyModeFlags({ readOnly, authRequired, authenticated } = {}) {
+    const prevReadOnly = state.readOnly;
+    if (readOnly !== undefined) state.readOnly = Boolean(readOnly);
+    if (authRequired !== undefined) state.authRequired = Boolean(authRequired);
+    if (authenticated !== undefined) state.authenticated = Boolean(authenticated);
+
+    const roBanner = $("readOnlyBanner");
+    if (roBanner) roBanner.hidden = !state.readOnly;
+    document.body.classList.toggle("is-readonly", state.readOnly);
+
+    const logoutBtn = $("btnAuthLogout");
+    if (logoutBtn) logoutBtn.hidden = !(state.authRequired && state.authenticated);
+
+    setReadOnlyControl($("btnConnectQuick"), state.readOnly);
+    setReadOnlyControl($("btnPauseIdle"), state.readOnly);
+    setReadOnlyControl($("btnTestAll"), state.readOnly);
+    setReadOnlyControl($("btnPgRun"), state.readOnly || Boolean(state.activeRunId));
+    setReadOnlyControl($("btnInstallDetected"), state.readOnly);
+    setReadOnlyControl($("btnSaveRules"), state.readOnly);
+    setReadOnlyControl($("masterHooksSwitch"), state.readOnly);
+    const masterLabel = $("masterHooksSwitch")?.closest(".switch-label");
+    if (masterLabel) {
+      if (masterLabel.dataset.origTitle === undefined) {
+        masterLabel.dataset.origTitle = masterLabel.getAttribute("title") || "";
+      }
+      masterLabel.setAttribute("title", state.readOnly ? READ_ONLY_TIP : masterLabel.dataset.origTitle);
+    }
+    if ($("rulesOffload")) $("rulesOffload").disabled = state.readOnly;
+    if ($("rulesLocal")) $("rulesLocal").disabled = state.readOnly;
+
+    if (prevReadOnly !== state.readOnly && state.fleet) {
+      renderTopology({ forceLanes: true });
+      renderCatalog();
+      if (state.hooks.length) renderHooks();
     }
   }
 
   // ---------- AUTH GATE ----------
+  function stopSSEReconnectTimer() {
+    if (state.sseReconnectTimer) {
+      clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = null;
+    }
+  }
+
   function showAuthGate() {
+    stopSSEReconnectTimer();
     if (state.sse) {
       try { state.sse.close(); } catch {}
       state.sse = null;
     }
+    applyModeFlags({ authenticated: false });
     $("authGate").hidden = false;
     $("appShell").hidden = true;
     $("authTokenInput")?.focus();
@@ -426,6 +526,7 @@
     }
     state.fleet = snap;
     if (snap.demo) $("demoBanner").hidden = false;
+    if (snap.read_only !== undefined) applyModeFlags({ readOnly: snap.read_only });
     if (snap.version && $("brandVer")) $("brandVer").textContent = `v${snap.version}`;
 
     const l1 = Number((snap.host && snap.host.load && snap.host.load[0]) || 0);
@@ -435,11 +536,23 @@
     state.ramHistory.push(ram);
     if (state.ramHistory.length > 24) state.ramHistory.shift();
 
+    const pgTopoSig = JSON.stringify(
+      (snap.lanes || []).map((l) => [
+        l.id, l.stage, l.label, l.provider, l.enabled, l.state,
+        l.slots?.job_busy, l.slots?.job_total, l.slots?.browser_busy, l.slots?.browser_total,
+        l.ready_reason,
+      ])
+    );
+    const pgTopoChanged = pgTopoSig !== state.lastPgTopoSig;
+    state.lastPgTopoSig = pgTopoSig;
+
     renderTopbar();
     renderTopology({ preserveInspectorFocus });
     renderCatalog();
     renderPlaygroundLanes();
-    updatePgRoutePreview();
+    if (state.tab === "playground" && pgTopoChanged) {
+      updatePgRoutePreview();
+    }
   }
 
   async function loadFleet({ silent = false } = {}) {
@@ -506,25 +619,49 @@
 
   function startSSE() {
     if (typeof EventSource === "undefined") return;
+    stopSSEReconnectTimer();
     if (state.sse) {
       try { state.sse.close(); } catch {}
+      state.sse = null;
     }
     const es = new EventSource("/api/stream");
     state.sse = es;
     es.addEventListener("fleet", (ev) => {
+      state.sseBackoffMs = 2000;
       try {
         const snap = JSON.parse(ev.data);
         if (state.offline) setOffline(false);
         applyFleetSnapshot(snap, { preserveInspectorFocus: true });
       } catch {}
     });
-    es.onerror = () => {
+    es.onerror = async () => {
+      if (state.sse !== es) return;
       es.close();
       state.sse = null;
-      if (!document.hidden) {
-        setTimeout(() => {
-          if (!state.sse && $("authGate").hidden) startSSE();
-        }, 4000);
+      stopSSEReconnectTimer();
+      if (!$("authGate").hidden) return;
+      try {
+        const r = await fetch("/api/health");
+        if (r.ok) {
+          const h = await r.json();
+          applyModeFlags({
+            readOnly: h.read_only,
+            authRequired: h.auth_required,
+            authenticated: h.authenticated,
+          });
+          if (h.auth_required && !h.authenticated) {
+            showAuthGate();
+            return;
+          }
+        }
+      } catch {}
+      if (!document.hidden && $("authGate").hidden && !state.sse) {
+        const delay = Math.min(15000, Math.max(2000, state.sseBackoffMs || 2000));
+        state.sseBackoffMs = Math.min(15000, delay * 2);
+        state.sseReconnectTimer = setTimeout(() => {
+          state.sseReconnectTimer = null;
+          if (!document.hidden && !state.sse && $("authGate").hidden) startSSE();
+        }, delay);
       }
     };
   }
@@ -533,6 +670,8 @@
     if (!document.hidden && $("authGate").hidden) {
       const closed = !state.sse || (typeof EventSource !== "undefined" && state.sse.readyState === EventSource.CLOSED);
       if (closed) {
+        state.sseBackoffMs = 2000;
+        stopSSEReconnectTimer();
         startSSE();
         loadFleet({ silent: true });
       }
@@ -1116,9 +1255,11 @@
     }
 
     if ($("stageModeHint")) {
-      $("stageModeHint").textContent = simActive
-        ? "Simulation preview (dashed green) · Real live streams stay glowing"
-        : "Live traffic only · Idle lanes stay quiet · Hover any request or lane to trace";
+      $("stageModeHint").textContent = state.readOnly
+        ? "Read-only telemetry · Hover any request or lane to trace"
+        : simActive
+          ? "Simulation preview (dashed green) · Real live streams stay glowing"
+          : "Live traffic only · Idle lanes stay quiet · Hover any request or lane to trace";
     }
 
     // Auto-focus first actively running lane in Inspector if user hasn't picked one yet
@@ -1141,6 +1282,7 @@
       d: state.density,
       lf: state.laneFilter,
       sc: state.scenario,
+      ro: state.readOnly,
       sel: state.selectedLaneId,
       selJob: state.selectedJobSlotId,
       hit: simActive ? scen.selected_lane : null,
@@ -1228,7 +1370,7 @@
                           </div>
                           <div class="lane-proc-right">
                             <span class="origin-timer job-elapsed" data-started="${j.started_epoch || ""}">${formatDuration(elapsed)}</span>
-                            <button class="proc-stop-btn" type="button" data-stop-slot="${esc(j.slot_id)}" title="Stop process (PID ${esc(j.pid)})" aria-label="Stop ${esc(j.project || j.slot_id)}">${ICONS.stop}</button>
+                            <button class="proc-stop-btn" type="button" data-stop-slot="${esc(j.slot_id)}" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : `title="Stop process (PID ${esc(j.pid)})"`} aria-label="Stop ${esc(j.project || j.slot_id)}">${ICONS.stop}</button>
                           </div>
                         </div>`;
                     })
@@ -1237,7 +1379,7 @@
               : "";
 
             return `
-              <article class="${cls}" data-lane-id="${esc(l.id)}" draggable="true" tabindex="0" role="button" aria-pressed="${state.selectedLaneId === l.id ? "true" : "false"}" aria-label="Lane ${l.stage}: ${esc(l.label)}, ${esc(l.state)}">
+              <article class="${cls}" data-lane-id="${esc(l.id)}" draggable="${state.readOnly ? "false" : "true"}" tabindex="0" role="button" aria-pressed="${state.selectedLaneId === l.id ? "true" : "false"}" aria-label="Lane ${l.stage}: ${esc(l.label)}, ${esc(l.state)}">
                 ${isRunning ? `<div class="lane-energy-bar" aria-hidden="true"></div>` : ""}
                 <div class="lane-main">
                   <div class="lane-id-cluster">
@@ -1265,8 +1407,8 @@
                       ${slotMeterVisual}
                     </div>
                     <div class="lane-actions-mini">
-                      ${idx > 0 && state.laneFilter === "all" ? `<button class="mini-btn" type="button" data-move="up" data-id="${esc(l.id)}" title="Raise priority" aria-label="Move ${esc(l.label)} up">${ICONS.chevUp}</button>` : ""}
-                      ${idx < visibleLanes.length - 1 && state.laneFilter === "all" ? `<button class="mini-btn" type="button" data-move="down" data-id="${esc(l.id)}" title="Lower priority" aria-label="Move ${esc(l.label)} down">${ICONS.chevDown}</button>` : ""}
+                      ${idx > 0 && state.laneFilter === "all" ? `<button class="mini-btn" type="button" data-move="up" data-id="${esc(l.id)}" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : 'title="Raise priority"'} aria-label="Move ${esc(l.label)} up">${ICONS.chevUp}</button>` : ""}
+                      ${idx < visibleLanes.length - 1 && state.laneFilter === "all" ? `<button class="mini-btn" type="button" data-move="down" data-id="${esc(l.id)}" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : 'title="Lower priority"'} aria-label="Move ${esc(l.label)} down">${ICONS.chevDown}</button>` : ""}
                     </div>
                   </div>
                 </div>
@@ -1348,6 +1490,10 @@
 
       // Drag-and-drop priority reorder
       card.ondragstart = (ev) => {
+        if (state.readOnly) {
+          ev.preventDefault();
+          return;
+        }
         dragLaneId = card.dataset.laneId;
         card.classList.add("is-dragging");
         ev.dataTransfer.effectAllowed = "move";
@@ -1358,12 +1504,13 @@
         grid.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
       };
       card.ondragover = (ev) => {
-        if (!dragLaneId || dragLaneId === card.dataset.laneId) return;
+        if (state.readOnly || !dragLaneId || dragLaneId === card.dataset.laneId) return;
         ev.preventDefault();
         card.classList.add("drag-over");
       };
       card.ondragleave = () => card.classList.remove("drag-over");
       card.ondrop = async (ev) => {
+        if (state.readOnly) return;
         ev.preventDefault();
         card.classList.remove("drag-over");
         const targetId = card.dataset.laneId;
@@ -1407,6 +1554,7 @@
     grid.querySelectorAll("[data-stop-slot]").forEach((btn) => {
       btn.onclick = (ev) => {
         ev.stopPropagation();
+        if (state.readOnly) return;
         stopSlotJob(btn.dataset.stopSlot);
       };
     });
@@ -1414,6 +1562,7 @@
     grid.querySelectorAll(".mini-btn").forEach((btn) => {
       btn.onclick = async (ev) => {
         ev.stopPropagation();
+        if (state.readOnly) return;
         const id = btn.dataset.id;
         const dir = btn.dataset.move;
         const ids = lanes.map((x) => x.id);
@@ -1627,7 +1776,7 @@
             <div class="insp-id">${esc(job.origin_label || "CLI")} · PID ${esc(job.pid || "—")} · <span class="job-elapsed" data-started="${job.started_epoch || ""}">${formatDuration(elapsed)}</span></div>
           </div>
         </div>
-        <button class="btn btn-sm btn-danger" data-xray="stop" type="button">${ICONS.stop}<span>Stop</span></button>
+        <button class="btn btn-sm btn-danger" data-xray="stop" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.stop}<span>Stop</span></button>
       </div>
 
       <div class="insp-sec">
@@ -1680,7 +1829,7 @@
       <div class="insp-sec">
         <div class="ops-grid">
           <button class="btn btn-sm" data-xray="playground" type="button">${ICONS.play}<span>Run in Playground</span></button>
-          <button class="btn btn-sm btn-danger" data-xray="stop" type="button">${ICONS.stop}<span>Stop process</span></button>
+          <button class="btn btn-sm btn-danger" data-xray="stop" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.stop}<span>Stop process</span></button>
         </div>
       </div>
     `;
@@ -1695,7 +1844,10 @@
       };
     }
     container.querySelectorAll('[data-xray="stop"]').forEach((btn) => {
-      btn.onclick = () => stopSlotJob(job.slot_id);
+      btn.onclick = () => {
+        if (state.readOnly) return;
+        stopSlotJob(job.slot_id);
+      };
     });
     const copyBtn = container.querySelector('[data-xray="copy"]');
     if (copyBtn) copyBtn.onclick = () => copyText(job.cmd || "", "Copied running command");
@@ -1749,7 +1901,7 @@
               .map((j) => {
                 const elapsed = j.started_epoch ? Math.max(0, Math.floor(nowSec - Number(j.started_epoch))) : 0;
                 return `
-                  <div class="instance-row" style="cursor:pointer;" data-insp-job="${esc(j.slot_id)}">
+                  <div class="instance-row" style="cursor:pointer;" data-insp-job="${esc(j.slot_id)}" tabindex="0" role="button" aria-label="Inspect running process ${esc(j.project || j.summary || "task")}">
                     <div class="instance-left">
                       <span class="status-dot dot-info dot-pulse"></span>
                       <span class="instance-name" title="${esc(j.cmd || "")}">${esc(j.project || j.summary || "task")}</span>
@@ -1787,8 +1939,8 @@
           </div>
         </div>
         <div class="insp-head-btns">
-          <button class="btn btn-sm" data-insp="edit" type="button" title="Edit config and credentials">${ICONS.edit}<span>Edit</span></button>
-          <button class="btn btn-sm" data-insp="toggle" type="button">${lane.enabled ? "Disable" : "Enable"}</button>
+          <button class="btn btn-sm" data-insp="edit" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : 'title="Edit config and credentials"'}>${ICONS.edit}<span>Edit</span></button>
+          <button class="btn btn-sm" data-insp="toggle" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${lane.enabled ? "Disable" : "Enable"}</button>
         </div>
       </div>
 
@@ -1832,29 +1984,29 @@
         <div class="tune-grid">
           <label class="field">
             <span class="field-label">Max timeout (s)</span>
-            <input class="input mono" type="number" data-insp-field="timeout" value="${lane.max_timeout_sec}" min="30" max="7200">
+            <input class="input mono" type="number" data-insp-field="timeout" value="${lane.max_timeout_sec}" min="30" max="7200" ${state.readOnly ? "disabled" : ""}>
           </label>
           <label class="field">
             <span class="field-label">Job slots</span>
-            <input class="input mono" type="number" data-insp-field="slots" value="${lane.config.job_slots || 2}" min="1" max="32">
+            <input class="input mono" type="number" data-insp-field="slots" value="${lane.config.job_slots || 2}" min="1" max="32" ${state.readOnly ? "disabled" : ""}>
           </label>
         </div>
-        <button class="btn btn-sm btn-primary" data-insp="save-tune" type="button">Save tuning</button>
+        <button class="btn btn-sm btn-primary" data-insp="save-tune" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>Save tuning</button>
       </div>
 
       <div class="insp-sec">
         <div class="insp-sec-title">Operations</div>
         <div class="ops-grid">
-          <button class="btn btn-sm" data-act="test" type="button">${ICONS.test}<span>Test link</span></button>
-          <button class="btn btn-sm" data-act="reset_health" type="button">${ICONS.reset}<span>Reset health</span></button>
-          ${lane.supports_provision ? `<button class="btn btn-sm" data-act="provision" type="button">${ICONS.bolt}<span>Provision</span></button>` : ""}
-          ${lane.supports_pause ? `<button class="btn btn-sm" data-act="pause" type="button">${ICONS.pause}<span>Pause VM</span></button>` : ""}
-          ${lane.supports_prune ? `<button class="btn btn-sm" data-act="prune" type="button">${ICONS.prune}<span>Prune cache</span></button>` : ""}
+          <button class="btn btn-sm" data-act="test" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.test}<span>Test link</span></button>
+          <button class="btn btn-sm" data-act="reset_health" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.reset}<span>Reset health</span></button>
+          ${lane.supports_provision ? `<button class="btn btn-sm" data-act="provision" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.bolt}<span>Provision</span></button>` : ""}
+          ${lane.supports_pause ? `<button class="btn btn-sm" data-act="pause" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.pause}<span>Pause VM</span></button>` : ""}
+          ${lane.supports_prune ? `<button class="btn btn-sm" data-act="prune" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.prune}<span>Prune cache</span></button>` : ""}
         </div>
         ${
           lane.provider !== "local"
             ? `<div class="ops-danger-row">
-                <button class="btn btn-sm btn-danger" data-insp="delete" type="button">${confirmingDel ? "Click again to confirm removal" : "Remove lane"}</button>
+                <button class="btn btn-sm btn-danger" data-insp="delete" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${confirmingDel ? "Click again to confirm removal" : "Remove lane"}</button>
               </div>`
             : ""
         }
@@ -1864,12 +2016,20 @@
 
   function wireInspectorActions(container, lane, { closeSheetOnDelete = false } = {}) {
     container.querySelectorAll("[data-insp-job]").forEach((row) => {
-      row.onclick = () => selectActiveJob(row.dataset.inspJob, lane.id);
+      const openJob = () => selectActiveJob(row.dataset.inspJob, lane.id);
+      row.onclick = openJob;
+      row.onkeydown = (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          openJob();
+        }
+      };
     });
 
     const editBtn = container.querySelector('[data-insp="edit"]');
     if (editBtn) {
       editBtn.onclick = () => {
+        if (state.readOnly) return;
         if (!$("detailModal").hidden) unlockBodyForModal($("detailModal"));
         openConnectModal(lane.provider, lane);
       };
@@ -1878,6 +2038,7 @@
     const togBtn = container.querySelector('[data-insp="toggle"]');
     if (togBtn) {
       togBtn.onclick = async () => {
+        if (state.readOnly) return;
         try {
           await api(`/api/lanes/${encodeURIComponent(lane.id)}`, {
             method: "PATCH",
@@ -1895,6 +2056,7 @@
     const saveBtn = container.querySelector('[data-insp="save-tune"]');
     if (saveBtn) {
       saveBtn.onclick = async () => {
+        if (state.readOnly) return;
         const timeoutVal = Number(container.querySelector('[data-insp-field="timeout"]').value);
         const slotsVal = Number(container.querySelector('[data-insp-field="slots"]').value);
         try {
@@ -1912,6 +2074,7 @@
 
     container.querySelectorAll("[data-act]").forEach((btn) => {
       btn.onclick = async () => {
+        if (state.readOnly) return;
         const act = btn.dataset.act;
         btn.disabled = true;
         try {
@@ -1927,7 +2090,7 @@
         } catch (e) {
           toast(`${act} failed: ${e.message}`, "err");
         } finally {
-          btn.disabled = false;
+          btn.disabled = state.readOnly;
         }
       };
     });
@@ -1935,6 +2098,7 @@
     const delBtn = container.querySelector('[data-insp="delete"]');
     if (delBtn) {
       delBtn.onclick = async () => {
+        if (state.readOnly) return;
         if (state.confirmDeleteLaneId !== lane.id) {
           state.confirmDeleteLaneId = lane.id;
           renderInspector();
@@ -2077,8 +2241,29 @@
       connectedByKind[l.provider] = (connectedByKind[l.provider] || 0) + 1;
     });
 
-    // Update category pill counts dynamically
     const catalog = f.catalog || [];
+    const pfProvs = (state.preflight && state.preflight.providers) || {};
+    const catalogSig = JSON.stringify({
+      view: state.catalogView,
+      cat: state.providerCat,
+      cap: state.providerCap,
+      stack: state.providerStack,
+      q: state.providerQuery.trim().toLowerCase(),
+      ro: state.readOnly,
+      items: catalog.map((p) => {
+        const pf = pfProvs[p.kind];
+        return [
+          p.kind, p.name, p.category, p.specs, p.pricing,
+          p.supports_docker, p.supports_browser, p.supports_pause, p.supports_provision,
+          connectedByKind[p.kind] || 0,
+          pf ? [pf.ready, pf.status, pf.detected_hint, pf.install_cmd] : null,
+        ];
+      }),
+    });
+    if (catalogSig === state.lastCatalogSig) return;
+    state.lastCatalogSig = catalogSig;
+
+    // Update category pill counts dynamically
     const catCounts = { all: catalog.length, "cloud-vm": 0, sandbox: 0, serverless: 0, ssh: 0, local: 0 };
     catalog.forEach((p) => {
       if (catCounts[p.category] != null) catCounts[p.category] += 1;
@@ -2118,6 +2303,7 @@
 
     const gridEl = $("catalogGrid");
     const matEl = $("catalogMatrix");
+    const roBtnAttr = state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : "";
 
     if (state.catalogView === "matrix") {
       gridEl.hidden = true;
@@ -2140,7 +2326,7 @@
             ${list
               .map((p) => {
                 const cnt = connectedByKind[p.kind] || 0;
-                const pf = state.preflight && state.preflight.providers && state.preflight.providers[p.kind];
+                const pf = pfProvs[p.kind];
                 const isLocalConfigured = p.kind === "local" && cnt > 0;
                 return `
                 <tr>
@@ -2151,7 +2337,7 @@
                   <td class="mono">${p.supports_pause ? "Yes" : "No"}</td>
                   <td style="font-size:12px;color:var(--ink-2);">${esc(p.pricing)}</td>
                   <td class="mono" style="font-size:12px;color:${pf && !pf.ready ? "var(--warn)" : "var(--accent)"};">${esc(pf ? pf.status : "Ready")}</td>
-                  <td><button class="btn btn-sm" data-connect="${esc(p.kind)}" type="button">${isLocalConfigured ? "Configure" : cnt ? "Add lane" : "Connect"}</button></td>
+                  <td><button class="btn btn-sm" data-connect="${esc(p.kind)}" type="button" ${roBtnAttr}>${isLocalConfigured ? "Configure" : cnt ? "Add lane" : "Connect"}</button></td>
                 </tr>`;
               })
               .join("")}
@@ -2180,7 +2366,7 @@
       .map((p) => {
         const cnt = connectedByKind[p.kind] || 0;
         const catLabel = CATEGORY_LABELS[p.category] || p.category;
-        const pf = state.preflight && state.preflight.providers && state.preflight.providers[p.kind];
+        const pf = pfProvs[p.kind];
         const isLocalConfigured = p.kind === "local" && cnt > 0;
         const ctaLabel = isLocalConfigured ? "Configure" : cnt ? "Add lane" : "Connect";
         return `
@@ -2197,7 +2383,7 @@
                 <div class="cat-specs" title="${esc(p.specs)}">${esc(p.specs)}</div>
               </div>
             </div>
-            <button class="cat-connect-btn" data-connect="${esc(p.kind)}" type="button">
+            <button class="cat-connect-btn" data-connect="${esc(p.kind)}" type="button" ${roBtnAttr}>
               <span>${ctaLabel}</span>
               ${ICONS.arrowUpRight}
             </button>
@@ -2227,6 +2413,7 @@
   }
 
   function handleProviderCardAction(kind) {
+    if (state.readOnly) return;
     if (kind === "local" && state.fleet) {
       const existingLocal = state.fleet.lanes.find((l) => l.provider === "local");
       if (existingLocal) {
@@ -2562,8 +2749,8 @@
         <div class="hook-foot">
           <button class="btn-link" data-diff="${esc(h.id)}" type="button">Preview JSON diff</button>
           <div class="hook-foot-actions">
-            <label class="switch-label" title="Toggle PreToolUse hook for ${esc(h.name)}">
-              <input type="checkbox" class="switch-input" data-hook="${esc(h.id)}" ${h.installed ? "checked" : ""}>
+            <label class="switch-label" title="${state.readOnly ? READ_ONLY_TIP : `Toggle PreToolUse hook for ${esc(h.name)}`}">
+              <input type="checkbox" class="switch-input" data-hook="${esc(h.id)}" ${h.installed ? "checked" : ""} ${state.readOnly ? "disabled" : ""}>
               <span class="switch-track" aria-hidden="true"></span>
               <span>${h.installed ? "Enabled" : "Off"}</span>
             </label>
@@ -2576,6 +2763,10 @@
 
     $("hooksGrid").querySelectorAll("[data-hook]").forEach((inp) => {
       inp.onchange = async () => {
+        if (state.readOnly) {
+          inp.checked = !inp.checked;
+          return;
+        }
         inp.disabled = true;
         try {
           const res = await api("/api/hooks/toggle", {
@@ -2591,7 +2782,7 @@
           toast(e.message, "err");
           inp.checked = !inp.checked;
         } finally {
-          inp.disabled = false;
+          inp.disabled = state.readOnly;
         }
       };
     });
@@ -2668,8 +2859,13 @@
         ? `Predicted live lane: #${res.predicted_route.selected_stage} ${res.predicted_route.selected_lane} (${res.predicted_route.provider})`
         : "";
       const traceSteps = [...(res.steps || []), ...(pred ? [pred] : [])];
+      const hooksPaused = Boolean(res.hooks_paused || ($("masterHooksSwitch") && !$("masterHooksSwitch").checked));
+      const pausedNoteHtml = hooksPaused
+        ? `<div class="sim-paused-note" role="status"><span class="status-dot dot-warn"></span><span><strong>Global auto-offload is currently paused.</strong> Matching commands will pass through locally until resumed.</span></div>`
+        : "";
 
       out.innerHTML = `
+        ${pausedNoteHtml}
         <div class="sim-head">
           <div class="sim-head-left">
             <span class="sim-decision ${badgeCls}">${esc(badgeTxt)}</span>
@@ -2716,6 +2912,9 @@
   function renderPlaygroundLanes() {
     const sel = $("pgLane");
     if (!sel || !state.fleet) return;
+    const pgSig = JSON.stringify((state.fleet.lanes || []).map((l) => [l.id, l.stage, l.label, l.provider]));
+    if (pgSig === state.lastPgLanesSig) return;
+    state.lastPgLanesSig = pgSig;
     const prev = sel.value;
     sel.innerHTML =
       `<option value="">Auto-route (priority cascade)</option>` +
@@ -2723,9 +2922,20 @@
     if (prev) sel.value = prev;
   }
 
+  function schedulePgRoutePreview(delayMs = 150) {
+    clearTimeout(state.pgRouteTimer);
+    state.pgRouteTimer = setTimeout(() => {
+      state.pgRouteTimer = null;
+      updatePgRoutePreview();
+    }, delayMs);
+  }
+
   async function updatePgRoutePreview() {
     const el = $("pgRoutePreview");
     if (!el || !state.fleet) return;
+    clearTimeout(state.pgRouteTimer);
+    state.pgRouteTimer = null;
+    const seq = ++state.pgRouteSeq;
     const qs = new URLSearchParams({
       cmd: $("pgCmd").value.trim(),
       browser: $("pgBrowser").checked ? "1" : "0",
@@ -2735,6 +2945,7 @@
     });
     try {
       const sim = await api(`/api/route/simulate?${qs.toString()}`);
+      if (seq !== state.pgRouteSeq) return;
       el.classList.toggle("is-none", !sim.selected_lane);
       if (sim.selected_lane) {
         el.innerHTML = `<span class="status-dot dot-ok"></span><span>Will route →</span><span class="route-target">#${sim.selected_stage} ${esc(sim.selected_lane)}</span><span>(${esc(sim.provider)})</span>`;
@@ -2744,18 +2955,35 @@
     } catch {}
   }
 
+  function shellQuote(val) {
+    const s = String(val ?? "");
+    if (!s) return "''";
+    if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+    return `'${s.replace(/'/g, "'\\''")}'`;
+  }
+
   function buildPgCliSnippet() {
     const parts = ["boxlane run"];
-    if ($("pgLane").value) parts.push(`--lane ${$("pgLane").value}`);
+    if ($("pgLane").value) parts.push(`--lane ${shellQuote($("pgLane").value)}`);
     if ($("pgBrowser").checked) parts.push("--browser");
     if ($("pgDocker").checked) parts.push("--docker");
     if ($("pgNoSync").checked) parts.push("--no-sync");
     const t = Number($("pgTimeout").value) || 60;
     if (t !== 600) parts.push(`--timeout ${t}`);
     const cwd = ($("pgCwd")?.value || "").trim();
-    if (cwd) parts.push(`--dir "${cwd}"`);
+    if (cwd) parts.push(`--dir ${shellQuote(cwd)}`);
+    const installMode = ($("pgInstallMode")?.value || "auto").trim();
+    if (installMode && installMode !== "auto") parts.push(`--install ${shellQuote(installMode)}`);
+    const envRaw = ($("pgEnv")?.value || "").trim();
+    if (envRaw) {
+      envRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.includes("="))
+        .forEach((kv) => parts.push(`-e ${shellQuote(kv)}`));
+    }
     const pull = ($("pgPull")?.value || "").trim();
-    if (pull) pull.split(",").map((s) => s.trim()).filter(Boolean).forEach((p) => parts.push(`--pull ${p}`));
+    if (pull) pull.split(",").map((s) => s.trim()).filter(Boolean).forEach((p) => parts.push(`--pull ${shellQuote(p)}`));
     parts.push("--", $("pgCmd").value.trim());
     return parts.join(" ");
   }
@@ -2802,17 +3030,25 @@
       )
       .join("");
     list.querySelectorAll("[data-pg-rec]").forEach((el) => {
-      el.onclick = () => {
+      const loadRecent = () => {
         const rec = state.pgSessionRuns[Number(el.dataset.pgRec)];
         if (!rec) return;
         $("pgCmd").value = rec.cmd;
         $("pgCmd").focus();
         updatePgRoutePreview();
       };
+      el.onclick = loadRecent;
+      el.onkeydown = (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          loadRecent();
+        }
+      };
     });
   }
 
   async function runPlayground() {
+    if (state.readOnly) return;
     const btn = $("btnPgRun");
     const cancelBtn = $("btnPgCancel");
     const cmd = $("pgCmd").value.trim();
@@ -3001,7 +3237,7 @@
       clearInterval(timerIv);
       state.activeRunId = null;
       state.activeRunController = null;
-      btn.disabled = false;
+      btn.disabled = state.readOnly;
       btn.innerHTML = `${ICONS.play}<span>Dispatch</span>`;
       cancelBtn.hidden = true;
     }
@@ -3308,7 +3544,7 @@
         <p class="meta-text" style="margin:0;">Download a sanitized copy of routing.json with all API keys and tokens stripped.</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-sm btn-primary" id="btnExportCfg" type="button">Download sanitized routing.json</button>
-          <button class="btn btn-sm" id="btnResetAllBreakers" type="button">${ICONS.reset}<span>Reset all circuit breakers</span></button>
+          <button class="btn btn-sm" id="btnResetAllBreakers" type="button" ${state.readOnly ? `disabled title="${READ_ONLY_TIP}"` : ""}>${ICONS.reset}<span>Reset all circuit breakers</span></button>
         </div>
       </div>
     `;
@@ -3328,6 +3564,7 @@
       }
     };
     $("btnResetAllBreakers").onclick = async () => {
+      if (state.readOnly) return;
       try {
         const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "reset_health" }) });
         toast(res.message);
@@ -3347,11 +3584,17 @@
       { label: "Go to Agent Hooks", meta: "Tab", run: () => setTab("hooks") },
       { label: "Go to Run Playground", meta: "Tab", run: () => setTab("playground") },
       { label: "Go to Dispatch History", meta: "Tab", run: () => setTab("history") },
-      { label: "Test all enabled lanes", meta: "Action", run: () => $("btnTestAll").click() },
-      { label: "Pause all idle cloud VMs", meta: "Action", run: () => $("btnPauseIdle").click() },
-      { label: "Switch light / dark theme", meta: "Shortcut T", run: () => applyTheme(state.theme === "dark" ? "light" : "dark") },
-      { label: "Open System Doctor & Config Export", meta: "Diagnostics", run: () => openDoctorDrawer() },
     ];
+    if (!state.readOnly) {
+      cmds.push(
+        { label: "Test all enabled lanes", meta: "Action", run: () => $("btnTestAll").click() },
+        { label: "Pause all idle cloud VMs", meta: "Action", run: () => $("btnPauseIdle").click() }
+      );
+    }
+    cmds.push(
+      { label: "Switch light / dark theme", meta: "Shortcut T", run: () => applyTheme(state.theme === "dark" ? "light" : "dark") },
+      { label: "Open System Doctor & Config Export", meta: "Diagnostics", run: () => openDoctorDrawer() }
+    );
     if (state.fleet) {
       state.fleet.lanes.forEach((l) => {
         cmds.push({
@@ -3364,13 +3607,15 @@
           },
         });
       });
-      (state.fleet.catalog || []).forEach((p) => {
-        cmds.push({
-          label: `Connect provider: ${p.name}`,
-          meta: p.category,
-          run: () => handleProviderCardAction(p.kind),
+      if (!state.readOnly) {
+        (state.fleet.catalog || []).forEach((p) => {
+          cmds.push({
+            label: `Connect provider: ${p.name}`,
+            meta: p.category,
+            run: () => handleProviderCardAction(p.kind),
+          });
         });
-      });
+      }
     }
     return cmds;
   }
@@ -3445,9 +3690,30 @@
 
   $("btnCopyInstall").onclick = () => copyText("uv tool install boxlane && boxlane ui --open", "Copied install command");
   $("btnRetryConn").onclick = () => {
+    state.sseBackoffMs = 2000;
     loadFleet();
     startSSE();
   };
+
+  if ($("btnAuthLogout")) {
+    $("btnAuthLogout").onclick = async () => {
+      stopSSEReconnectTimer();
+      if (state.sse) {
+        try { state.sse.close(); } catch {}
+        state.sse = null;
+      }
+      try {
+        await fetch("/api/auth/logout", {
+          method: "POST",
+          headers: { "X-Boxlane-CSRF": "1", "Content-Type": "application/json" },
+          body: "{}",
+        });
+      } catch {}
+      if ($("authTokenInput")) $("authTokenInput").value = "";
+      if ($("authErr")) $("authErr").hidden = true;
+      showAuthGate();
+    };
+  }
 
   $("btnRefresh").onclick = () => {
     const btn = $("btnRefresh");
@@ -3461,6 +3727,7 @@
 
   // + Connect works usefully from EVERY tab (never a dead click on Providers!)
   $("btnConnectQuick").onclick = () => {
+    if (state.readOnly) return;
     if (state.tab === "providers") {
       openCommandPalette("Connect provider:");
     } else {
@@ -3495,6 +3762,7 @@
 
   // Test All Lanes & Pause Idle
   $("btnTestAll").onclick = async () => {
+    if (state.readOnly) return;
     const btn = $("btnTestAll");
     btn.disabled = true;
     try {
@@ -3507,11 +3775,12 @@
     } catch (e) {
       toast(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = state.readOnly;
     }
   };
 
   $("btnPauseIdle").onclick = async () => {
+    if (state.readOnly) return;
     const btn = $("btnPauseIdle");
     btn.disabled = true;
     try {
@@ -3521,7 +3790,7 @@
     } catch (e) {
       toast(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = state.readOnly;
     }
   };
 
@@ -3621,10 +3890,15 @@
   // Agent hooks controls
   $("masterHooksSwitch").onchange = async () => {
     const enabled = $("masterHooksSwitch").checked;
+    if (state.readOnly) {
+      $("masterHooksSwitch").checked = !enabled;
+      return;
+    }
     try {
       await api("/api/settings", { method: "PATCH", body: JSON.stringify({ auto_offload_hooks: enabled }) });
       $("masterHooksLabel").textContent = enabled ? "Auto-offload active" : "Auto-offload paused";
       toast(enabled ? "Global auto-offload hooks resumed" : "Global auto-offload hooks paused");
+      runHookSim();
     } catch (e) {
       toast(e.message, "err");
       $("masterHooksSwitch").checked = !enabled;
@@ -3632,21 +3906,34 @@
   };
 
   $("btnInstallDetected").onclick = async () => {
+    if (state.readOnly) return;
     const targets = state.hooks.filter((h) => h.detected && !h.installed);
     if (!targets.length) {
       toast("All detected agents already have hooks installed");
       return;
     }
+    let succeeded = 0;
+    const failed = [];
     for (const h of targets) {
       try {
         await api("/api/hooks/toggle", { method: "POST", body: JSON.stringify({ harness: h.id, enable: true }) });
-      } catch {}
+        succeeded += 1;
+      } catch (e) {
+        failed.push(`${h.name || h.id}: ${e.message}`);
+      }
     }
-    toast(`Installed hooks for ${targets.length} detected agent(s)`);
+    if (failed.length && !succeeded) {
+      toast(`Failed to install hooks (${failed.length}/${targets.length}): ${failed[0]}`, "err");
+    } else if (failed.length) {
+      toast(`Installed ${succeeded} hook(s); ${failed.length} failed (${failed[0]})`, "err");
+    } else {
+      toast(`Installed hooks for ${succeeded} detected agent(s)`);
+    }
     await loadHooks();
   };
 
   $("btnSaveRules").onclick = async () => {
+    if (state.readOnly) return;
     try {
       await api("/api/settings", {
         method: "PATCH",
@@ -3694,7 +3981,7 @@
   ["pgLane", "pgTimeout", "pgBrowser", "pgDocker"].forEach((id) => {
     $(id).addEventListener("change", updatePgRoutePreview);
   });
-  $("pgCmd").addEventListener("input", updatePgRoutePreview);
+  $("pgCmd").addEventListener("input", () => schedulePgRoutePreview(150));
   $("pgCmd").onkeydown = (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
@@ -3753,6 +4040,7 @@
     errEl.hidden = true;
     try {
       await api("/api/auth/login", { method: "POST", body: JSON.stringify({ token: $("authTokenInput").value }) });
+      applyModeFlags({ authenticated: true });
       hideAuthGate();
       bootData();
     } catch (e) {
@@ -3761,8 +4049,38 @@
     }
   };
 
-  // Global keyboard ergonomics (Cmd/Ctrl+K, Esc, /, T)
+  // Global keyboard ergonomics (Tab focus trap, Cmd/Ctrl+K, Esc, /, T)
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      const modal = getActiveModal();
+      if (modal) {
+        const focusables = getModalFocusable(modal);
+        if (!focusables.length) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!modal.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+          return;
+        }
+      }
+      return;
+    }
+    if (!$("authGate").hidden) return;
     const inField = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -3865,6 +4183,11 @@
       const h = await fetch("/api/health").then((r) => r.json());
       if (h.version && $("brandVer")) $("brandVer").textContent = `v${h.version}`;
       if (h.demo) $("demoBanner").hidden = false;
+      applyModeFlags({
+        readOnly: h.read_only,
+        authRequired: h.auth_required,
+        authenticated: h.authenticated,
+      });
       if (h.auth_required && !h.authenticated) {
         showAuthGate();
         return;

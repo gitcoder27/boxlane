@@ -279,9 +279,36 @@ textarea:focus-visible {
   background: linear-gradient(90deg, var(--info-dim), transparent 65%), var(--surface-1);
 }
 
+.readonly-banner {
+  border-bottom-color: var(--warn-line);
+  background: linear-gradient(90deg, var(--warn-dim), transparent 65%), var(--surface-1);
+}
+
 .offline-banner {
   border-bottom-color: var(--danger-line);
   background: linear-gradient(90deg, var(--danger-dim), transparent 65%), var(--surface-1);
+}
+
+body.is-readonly .drag-grip {
+  opacity: 0.25;
+  cursor: default;
+}
+
+body.is-readonly .lane-card {
+  cursor: pointer;
+}
+
+body.is-readonly .switch-label:has(.switch-input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mini-btn:disabled,
+.proc-stop-btn:disabled,
+.cat-connect-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: auto;
 }
 
 .mode-banner-inner {
@@ -3935,6 +3962,22 @@ textarea:focus-visible {
   border: 1px solid var(--line);
   border-radius: 10px;
   overflow: hidden;
+}
+
+.sim-paused-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.34);
+  color: #fbbf24;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sim-paused-note strong {
+  color: #fde68a;
 }
 
 .sim-head {
