@@ -20,6 +20,7 @@ AUTH_HEADER_RE = re.compile(r"(?i)(\b(?:proxy-)?authorization[\"']?\s*[:=][ \t]*
 URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@")
 KEY_PREFIX_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{12,}|e2b_[A-Za-z0-9_-]{12,}|dtn_[A-Za-z0-9_-]{12,}|"
+    r"sbx_[A-Za-z0-9_-]{12,}|fs_[A-Za-z0-9_-]{12,}|ib_[A-Za-z0-9_-]{12,}|"
     r"ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"ak-[A-Za-z0-9_-]{12,}|as-[A-Za-z0-9_-]{12,})\b"
 )
@@ -133,13 +134,31 @@ def load_credentials(provider: str) -> dict[str, Any]:
 
 def delete_credentials(provider: str) -> bool:
     path = _cred_path(provider)
-    if path.is_file():
+    if not path.parent.is_dir():
+        return False
+    lock_path = path.with_name(f".{path.name}.lock")
+    try:
+        lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        if path.is_file():
+            try:
+                path.unlink()
+                return True
+            except OSError:
+                return False
+        return False
+    finally:
         try:
-            path.unlink()
-            return True
+            fcntl.flock(lfd, fcntl.LOCK_UN)
         except OSError:
-            return False
-    return False
+            pass
+        try:
+            os.close(lfd)
+        except OSError:
+            pass
 
 
 def redacted_credentials_summary(provider: str, secret_fields: set[str] | None = None) -> dict[str, Any]:

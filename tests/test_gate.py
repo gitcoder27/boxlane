@@ -185,3 +185,115 @@ def test_hook_installer_guards_corrupt_json_shapes(tmp_path: pathlib.Path):
     assert gate.install_hook("antigravity", base_home=h)[0] is False
     assert gate.uninstall_hook("antigravity", base_home=h)[0] is False
 
+
+def test_hook_installer_preserves_unrelated_boxlane_path_hooks_and_cleans_tmp(tmp_path: pathlib.Path, monkeypatch):
+    h = tmp_path / "unrelated-hook-home"
+    claude_cfg = h / ".claude" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True)
+    unrelated_entry = {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "/home/user/projects/boxlane/scripts/audit-hook.sh"}],
+    }
+    claude_cfg.write_text(json.dumps({"hooks": {"PreToolUse": [unrelated_entry]}}), encoding="utf-8")
+
+    # _is_boxlane_hook_entry must NOT match arbitrary paths containing "boxlane"
+    assert gate._is_boxlane_hook_entry(unrelated_entry) is False
+    assert gate._is_boxlane_hook_entry({"matcher": "Bash", "command": "/usr/bin/boxlane-gate --harness claude"}) is True
+    assert gate._is_boxlane_hook_entry({"matcher": "Bash", "command": "boxlane gate --harness claude"}) is True
+
+    # preview_hook_diff and install_hook must add Boxlane hook alongside unrelated hook
+    diff = gate.preview_hook_diff("claude", base_home=h)
+    assert diff is not None
+    after = json.loads(diff["after_json"])
+    assert len(after["hooks"]["PreToolUse"]) == 2
+    assert unrelated_entry in after["hooks"]["PreToolUse"]
+
+    ok_i, msg_i = gate.install_hook("claude", base_home=h)
+    assert ok_i, msg_i
+    installed = json.loads(claude_cfg.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert len(installed) == 2
+    assert unrelated_entry in installed
+
+    # uninstall_hook must remove ONLY Boxlane's entry and preserve unrelated_entry
+    ok_u, msg_u = gate.uninstall_hook("claude", base_home=h)
+    assert ok_u, msg_u
+    remaining = json.loads(claude_cfg.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert remaining == [unrelated_entry]
+
+    # Temp file cleanup on os.replace failure
+    def boom_replace(_src, _dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gate.os, "replace", boom_replace)
+    try:
+        gate.install_hook("claude", base_home=h)
+        assert False, "expected OSError"
+    except OSError:
+        pass
+    leftover_tmps = [p for p in claude_cfg.parent.iterdir() if p.name.endswith(".tmp")]
+    assert leftover_tmps == []
+
+
+def test_strip_quoted_prevents_false_local_redirect_on_quoted_comparisons():
+    # Quoted '>' inside arguments must not trigger LOCAL_REDIRECT_RE
+    assert gate.LOCAL_REDIRECT_RE.search(gate._strip_quoted('pytest -k "x > 1"')) is None
+    assert gate.LOCAL_REDIRECT_RE.search(gate._strip_quoted("pytest -m 'a > b'")) is None
+    assert gate.LOCAL_REDIRECT_RE.search(gate._strip_quoted('npx playwright test --grep "a > b"')) is None
+    assert gate.LOCAL_REDIRECT_RE.search(gate._strip_quoted("pytest -q > out.log && echo done")) is not None
+
+    # Browser and test commands with quoted '>' offload cleanly
+    exp_pw = gate.explain_rewrite('npx playwright test --grep "x > 1"')
+    assert exp_pw["action"] == "rewrite" and exp_pw["mode"] == "offload"
+    assert exp_pw["is_browser"] is True
+
+    exp_py_m = gate.explain_rewrite('pytest -m "x > 1"')
+    assert exp_py_m["action"] == "rewrite" and exp_py_m["mode"] == "offload"
+
+    exp_multi = gate.explain_rewrite('npm run build && pytest -k "x > 1"')
+    assert exp_multi["action"] == "rewrite" and exp_multi["mode"] == "offload"
+
+    # Trailing log sink is preserved outside remote wrap
+    exp_sink = gate.explain_rewrite("pytest -q > out.log")
+    assert exp_sink["action"] == "rewrite" and exp_sink["mode"] == "offload"
+    assert exp_sink["rewritten"].endswith("> out.log")
+
+    # Non-trailing unquoted redirect still stays local
+    exp_mid_redir = gate.explain_rewrite("pytest -q > out.log && echo done")
+    assert exp_mid_redir["action"] == "rewrite" and exp_mid_redir["mode"] == "test-slot"
+
+    exp_pw_redir = gate.explain_rewrite("npx playwright test > out.log && echo done")
+    assert exp_pw_redir["action"] == "rewrite" and exp_pw_redir["mode"] == "browser-slot"
+
+
+def test_explain_rewrite_reports_hooks_paused_and_isolates_custom_rules(monkeypatch):
+    from boxlane import config
+
+    config.update_settings({"auto_offload_hooks": False})
+    exp_paused = gate.explain_rewrite("pytest -q")
+    assert exp_paused["action"] == "rewrite" and exp_paused["mode"] == "offload"
+    assert exp_paused["hooks_paused"] is True
+
+    # Also reported on early-return passthrough paths
+    assert gate.explain_rewrite("")["hooks_paused"] is True
+    assert gate.explain_rewrite("git status")["hooks_paused"] is True
+    assert gate.explain_rewrite("sudo ls")["hooks_paused"] is True
+    assert gate.explain_rewrite("boxlane run -- pytest")["hooks_paused"] is True
+
+    # Explicit hooks_enabled overrides config
+    assert gate.explain_rewrite("pytest -q", hooks_enabled=True)["hooks_paused"] is False
+    config.update_settings({"auto_offload_hooks": True})
+    assert gate.explain_rewrite("pytest -q")["hooks_paused"] is False
+    assert gate.explain_rewrite("pytest -q", hooks_enabled=False)["hooks_paused"] is True
+
+    # Passing custom_rules never touches host routing.json
+    def fail_load():
+        raise AssertionError("explain_rewrite must not read host config when custom_rules is passed")
+
+    monkeypatch.setattr(config, "load_config", fail_load)
+    exp_demo = gate.explain_rewrite("pytest -q", custom_rules=([], []))
+    assert exp_demo["mode"] == "offload"
+    assert exp_demo["hooks_paused"] is False
+    exp_demo_paused = gate.explain_rewrite("pytest -q", custom_rules=([], []), hooks_enabled=False)
+    assert exp_demo_paused["hooks_paused"] is True
+
+

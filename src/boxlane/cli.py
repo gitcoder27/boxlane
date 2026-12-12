@@ -1,22 +1,27 @@
-"""Unified Boxlane CLI entrypoint (`boxlane run|status|ui|init|provider|lanes|hooks|slot|gate|history|doctor`)."""
+"""Unified Boxlane CLI entrypoint (`boxlane run|explain|status|ui|init|provider|lanes|hooks|slot|gate|history|doctor`)."""
 from __future__ import annotations
 
 import argparse
 import getpass
+import importlib.util
 import json
 import pathlib
 import shlex
+import stat
 import sys
 import webbrowser
 from typing import Any
 
-from boxlane import __version__, config, gate, health, ledger, paths, router
+from boxlane import __version__, config, gate, health, ledger, paths, platform as bl_platform, router
 from boxlane.providers import get_driver, list_catalog
 from boxlane.providers.base import RunRequest
 from boxlane.security import delete_credentials, save_credentials
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if int(args.timeout) <= 0:
+        sys.stderr.write(f"Error: --timeout must be a positive integer (got {args.timeout})\n")
+        return 2
     cmd_parts = list(args.command or [])
     if cmd_parts and cmd_parts[0] == "--":
         cmd_parts = cmd_parts[1:]
@@ -25,6 +30,49 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
     user_cmd = cmd_parts[0] if len(cmd_parts) == 1 else shlex.join(cmd_parts)
     workdir = pathlib.Path(args.dir).resolve() if args.dir else pathlib.Path.cwd().resolve()
+
+    if args.dry_run:
+        is_b, uses_d = router.detect_flags(user_cmd, bool(args.browser), bool(args.docker))
+        cfg = config.load_config()
+        sim = router.simulate_route(
+            cfg["lanes"],
+            is_browser=is_b,
+            uses_docker=uses_d,
+            timeout_sec=int(args.timeout),
+            cwd=str(workdir),
+            pin_lane=args.lane,
+            allow_local=not bool(args.no_fallback),
+        )
+        reason = sim.get("reason") or ("" if sim.get("selected_lane") else "no eligible lane available")
+        payload = {
+            "dry_run": True,
+            "cmd": user_cmd,
+            "workdir": str(workdir),
+            "is_browser": is_b,
+            "uses_docker": uses_d,
+            "timeout_sec": int(args.timeout),
+            "allow_local_fallback": not bool(args.no_fallback),
+            **sim,
+            "reason": reason,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Dry-run route: {user_cmd}")
+            print(f"  Flags  : browser={'yes' if is_b else 'no'}, docker={'yes' if uses_d else 'no'}, timeout={int(args.timeout)}s")
+            if sim.get("selected_lane"):
+                print(
+                    f"  Target : #{sim['selected_stage']} {sim['selected_lane']} "
+                    f"({sim['provider']}:{sim.get('instance') or 'default'})"
+                )
+            else:
+                print(f"  Target : NONE ({reason})")
+            if sim.get("skipped"):
+                print("  Skipped:")
+                for s in sim["skipped"]:
+                    print(f"    - #{s['stage']} {s['lane_id']} ({s['provider']}): {s['reason']}")
+        return 0 if sim.get("selected_lane") else 125
+
     req = RunRequest(
         cmd=user_cmd,
         workdir=workdir,
@@ -46,6 +94,80 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if res.stderr and res.rc == 125:
         sys.stderr.write(res.stderr)
     return int(res.rc)
+
+
+def _cmd_explain(args: argparse.Namespace) -> int:
+    if args.timeout is not None and int(args.timeout) <= 0:
+        sys.stderr.write(f"Error: --timeout must be a positive integer (got {args.timeout})\n")
+        return 2
+    cmd_parts = list(args.command or [])
+    if cmd_parts and cmd_parts[0] == "--":
+        cmd_parts = cmd_parts[1:]
+    if not cmd_parts:
+        sys.stderr.write("Usage: boxlane explain [--json] [--dir PATH] [--timeout SEC] -- <command...>\n")
+        return 2
+    user_cmd = cmd_parts[0] if len(cmd_parts) == 1 else shlex.join(cmd_parts)
+    workdir = pathlib.Path(args.dir).resolve() if args.dir else pathlib.Path.cwd().resolve()
+    cfg = config.load_config()
+    timeout_sec = (
+        int(args.timeout)
+        if args.timeout is not None
+        else int(cfg.get("settings", {}).get("default_timeout_sec", 600))
+    )
+    gate_info = gate.explain_rewrite(user_cmd)
+    is_b, uses_d = router.detect_flags(
+        user_cmd,
+        explicit_browser=bool(gate_info.get("is_browser")),
+        explicit_docker=bool(gate_info.get("uses_docker")),
+    )
+    pin_lane = "local" if gate_info.get("mode") in ("browser-slot", "test-slot") else None
+    sim = router.simulate_route(
+        cfg["lanes"],
+        is_browser=is_b,
+        uses_docker=uses_d,
+        timeout_sec=timeout_sec,
+        cwd=str(workdir),
+        pin_lane=pin_lane,
+        allow_local=True,
+    )
+    route_reason = sim.get("reason") or ("" if sim.get("selected_lane") else "no eligible lane available")
+    route_info = {**sim, "reason": route_reason}
+    payload = {
+        "cmd": user_cmd,
+        "workdir": str(workdir),
+        "timeout_sec": timeout_sec,
+        "is_browser": is_b,
+        "uses_docker": uses_d,
+        "gate": gate_info,
+        "route": route_info,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    action_label = str(gate_info.get("action") or "passthrough").upper()
+    mode_label = f" ({gate_info['mode']})" if gate_info.get("mode") else ""
+    print(f"Command : {user_cmd}")
+    print(f"Hook    : {action_label}{mode_label} — {gate_info.get('reason', '')}")
+    if gate_info.get("hooks_paused"):
+        print("Warning : Auto-offload hooks are globally paused (`auto_offload_hooks=false`); live hooks will pass through.")
+    print(f"Rewrite : {gate_info.get('rewritten', user_cmd)}")
+    if gate_info.get("steps"):
+        print("Steps   :")
+        for idx, step in enumerate(gate_info["steps"], start=1):
+            print(f"  {idx}. {step}")
+    if route_info.get("selected_lane"):
+        print(
+            f"Route   : #{route_info['selected_stage']} {route_info['selected_lane']} "
+            f"({route_info['provider']}:{route_info.get('instance') or 'default'}) "
+            f"[browser={'yes' if is_b else 'no'}, docker={'yes' if uses_d else 'no'}, timeout={timeout_sec}s]"
+        )
+    else:
+        print(f"Route   : NONE ({route_reason})")
+    if route_info.get("skipped"):
+        print("Skipped :")
+        for s in route_info["skipped"]:
+            print(f"  - #{s['stage']} {s['lane_id']} ({s['provider']}): {s['reason']}")
+    return 0
 
 
 def _cmd_slot(args: argparse.Namespace) -> int:
@@ -216,6 +338,11 @@ def _cmd_lanes(args: argparse.Namespace) -> int:
         print("New lane order:", " -> ".join(l["id"] for l in lanes))
         return 0
     if sub == "remove":
+        existing = config.get_lane(args.lane_id)
+        if not existing:
+            print(f"Lane `{args.lane_id}` not found.")
+            return 1
+        delete_credentials(f"{existing['provider']}-{existing['id']}")
         ok = config.delete_lane(args.lane_id)
         print(f"Removed `{args.lane_id}`." if ok else f"Lane `{args.lane_id}` not found.")
         return 0 if ok else 1
@@ -235,15 +362,21 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         if not targets:
             print("No supported harnesses auto-detected. Specify one: claude, codex, antigravity, opencode.")
             return 1
+        had_error = False
         for hid in targets:
             ok, msg = gate.install_hook(hid)
+            if not ok:
+                had_error = True
             print(f"[{'OK' if ok else 'ERR'}] {msg}")
-        return 0
+        return 1 if had_error else 0
     if sub == "uninstall":
+        had_error = False
         for hid in args.harnesses:
             ok, msg = gate.uninstall_hook(hid)
+            if not ok:
+                had_error = True
             print(f"[{'OK' if ok else 'ERR'}] {msg}")
-        return 0
+        return 1 if had_error else 0
     return 1
 
 
@@ -260,19 +393,202 @@ def _cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_doctor(_args: argparse.Namespace) -> int:
+def _cmd_doctor(args: argparse.Namespace) -> int:
     snap = router.fleet_snapshot()
+    cfg_path = paths.routing_config_path()
+    creds_dir = paths.credentials_dir()
+    warnings: list[str] = []
+
+    path_info = {
+        "config_file": str(cfg_path),
+        "config_exists": cfg_path.is_file(),
+        "credentials_dir": str(creds_dir),
+        "credentials_dir_exists": creds_dir.is_dir(),
+        "events_log": str(paths.events_log_path()),
+        "lock_dir": str(paths.lock_dir()),
+        "health_file": str(paths.health_file_path()),
+    }
+
+    cli_tools: dict[str, dict[str, Any]] = {}
+    for tool in ("ssh", "rsync", "git", "gh", "freestyle", "instabox", "modal"):
+        found = bl_platform.find_executable(tool)
+        cli_tools[tool] = {"available": bool(found), "path": found}
+
+    python_sdks: dict[str, dict[str, Any]] = {}
+    for sdk in ("modal", "e2b", "daytona"):
+        spec = importlib.util.find_spec(sdk)
+        python_sdks[sdk] = {"installed": spec is not None, "origin": spec.origin if spec else None}
+
+    cred_files: list[dict[str, Any]] = []
+    cred_warnings: list[str] = []
+    dir_mode: int | None = None
+    dir_ok = True
+    if creds_dir.is_dir():
+        try:
+            dir_mode = stat.S_IMODE(creds_dir.stat().st_mode)
+            if dir_mode & 0o077 != 0:
+                dir_ok = False
+                msg = (
+                    f"Credentials directory {creds_dir} has permissive mode 0o{dir_mode:03o} "
+                    f"(expected 0o700; fix: chmod 700 {shlex.quote(str(creds_dir))})"
+                )
+                cred_warnings.append(msg)
+                warnings.append(msg)
+        except OSError:
+            pass
+        try:
+            entries = sorted(creds_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_file() or entry.name.endswith((".lock", ".tmp")):
+                continue
+            try:
+                fmode = stat.S_IMODE(entry.stat().st_mode)
+            except OSError:
+                continue
+            file_ok = (fmode & 0o077) == 0
+            cred_files.append({
+                "name": entry.name,
+                "path": str(entry),
+                "mode": f"0o{fmode:03o}",
+                "ok": file_ok,
+            })
+            if not file_ok:
+                msg = (
+                    f"Credential file {entry} has permissive mode 0o{fmode:03o} "
+                    f"(expected 0o600; fix: chmod 600 {shlex.quote(str(entry))})"
+                )
+                cred_warnings.append(msg)
+                warnings.append(msg)
+
+    credentials_audit = {
+        "dir": str(creds_dir),
+        "exists": creds_dir.is_dir(),
+        "dir_mode": f"0o{dir_mode:03o}" if dir_mode is not None else None,
+        "dir_ok": dir_ok,
+        "files": cred_files,
+        "warnings": cred_warnings,
+        "ok": len(cred_warnings) == 0,
+    }
+
+    tripped_breakers: list[dict[str, Any]] = []
+    for bkey, bval in sorted(health.read_all().items()):
+        if bval.get("tripped"):
+            rem = bval.get("remaining_sec", 0.0)
+            reason = bval.get("reason", "")
+            reset_hint = f"python3 -c \"from boxlane import health; health.reset({bkey!r})\""
+            tripped_breakers.append({
+                "key": bkey,
+                "remaining_sec": rem,
+                "fails": bval.get("fails", 0),
+                "reason": reason,
+                "reset_hint": reset_hint,
+            })
+            warnings.append(f"Circuit breaker tripped for {bkey}: {reason} (cooldown {rem}s)")
+
+    lanes_summary = [
+        {
+            "stage": l["stage"],
+            "id": l["id"],
+            "provider": l["provider"],
+            "enabled": l["enabled"],
+            "state": l["state"],
+            "ready_reason": l.get("ready_reason", ""),
+            "config_reason": l.get("config_reason", ""),
+        }
+        for l in snap["lanes"]
+    ]
+
+    hooks_info: list[dict[str, Any]] = []
+    for h in gate.detect_harnesses():
+        cfg_p = pathlib.Path(h["config_path"])
+        exists = cfg_p.is_file()
+        json_valid = True
+        json_error = ""
+        if exists:
+            try:
+                loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    json_valid = False
+                    json_error = "root JSON value must be an object"
+            except Exception as exc:
+                json_valid = False
+                json_error = str(exc)
+        if not json_valid:
+            warnings.append(f"Harness `{h['id']}` config at {cfg_p} has invalid JSON: {json_error}")
+        hooks_info.append({
+            **h,
+            "config_exists": exists,
+            "json_valid": json_valid,
+            "json_error": json_error,
+        })
+
+    report = {
+        "version": __version__,
+        "ok": len(warnings) == 0,
+        "paths": path_info,
+        "host": snap["host"],
+        "cli_tools": cli_tools,
+        "python_sdks": python_sdks,
+        "credentials": credentials_audit,
+        "tripped_breakers": tripped_breakers,
+        "lanes": lanes_summary,
+        "hooks": hooks_info,
+        "warnings": warnings,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0
+
     print(f"Boxlane Doctor · v{__version__}")
-    print(f"  Config file : {paths.routing_config_path()} ({'exists' if paths.routing_config_path().is_file() else 'using defaults'})")
+    print(f"  Config file : {cfg_path} ({'exists' if cfg_path.is_file() else 'using defaults'})")
+    print(f"  Creds dir   : {creds_dir} ({'exists' if creds_dir.is_dir() else 'not created'})")
     print(f"  Events log  : {paths.events_log_path()}")
     print(f"  Lock dir    : {paths.lock_dir()}")
     print(f"  Host        : {snap['host']['os']}/{snap['host']['arch']}, {snap['host']['cores']} cores, {snap['host']['mem_available_gib']} GiB free")
+
+    print("\nCLI Tools:")
+    for tool, info in cli_tools.items():
+        status = info["path"] if info["available"] else "missing"
+        print(f"  {tool:12s} {'OK' if info['available'] else '--':4s} {status}")
+
+    print("\nOptional Python SDKs:")
+    for sdk, info in python_sdks.items():
+        print(f"  {sdk:12s} {'installed' if info['installed'] else 'not installed'}")
+
+    print("\nCredentials Audit:")
+    if not credentials_audit["exists"]:
+        print("  No credentials directory yet.")
+    elif not cred_warnings:
+        print(f"  OK ({len(cred_files)} file(s), mode {credentials_audit['dir_mode']})")
+    else:
+        for w in cred_warnings:
+            print(f"  [WARN] {w}")
+
+    print("\nCircuit Breakers:")
+    if not tripped_breakers:
+        print("  None tripped.")
+    else:
+        for b in tripped_breakers:
+            print(f"  [TRIPPED] {b['key']} ({b['remaining_sec']}s remaining, fails={b['fails']}): {b['reason']}")
+            print(f"            Reset: {b['reset_hint']}")
+
     print("\nLanes:")
-    for l in snap["lanes"]:
-        print(f"  #{l['stage']} {l['id']:14s} [{l['state']:12s}] {l['config_reason']}")
+    for l in lanes_summary:
+        detail = l["ready_reason"] or l["config_reason"]
+        print(f"  #{l['stage']} {l['id']:14s} [{l['state']:12s}] {detail}")
+
     print("\nAgent Hooks:")
-    for h in gate.detect_harnesses():
-        print(f"  {h['id']:12s} detected={h['detected']} installed={h['installed']}")
+    for h in hooks_info:
+        jstat = "valid" if h["json_valid"] else f"INVALID ({h['json_error']})"
+        print(f"  {h['id']:12s} detected={h['detected']} installed={h['installed']} json={jstat}")
+
+    if warnings:
+        print(f"\nWarnings ({len(warnings)}):")
+        for w in warnings:
+            print(f"  - {w}")
     return 0
 
 
@@ -315,9 +631,19 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--pull", action="append", default=[], help="Pull REMOTE_REL[:LOCAL_PATH] artifacts back (repeatable)")
     pr.add_argument("--no-sync", action="store_true", help="Skip workspace upload sync")
     pr.add_argument("--no-fallback", action="store_true", help="Do not fall back to local host if cloud lanes are unavailable")
+    pr.add_argument("--dry-run", action="store_true", help="Simulate routing decision without executing or acquiring locks")
+    pr.add_argument("--json", action="store_true", help="Output machine-readable JSON (with --dry-run)")
     pr.add_argument("-q", "--quiet", action="store_true", help="Suppress Boxlane routing banners on stderr")
     pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
     pr.set_defaults(func=_cmd_run)
+
+    # explain
+    pex = sub.add_parser("explain", help="Explain hook rewrite rules and predicted live fleet route for a command")
+    pex.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    pex.add_argument("--dir", default=None, help="Working directory to evaluate (default: current directory)")
+    pex.add_argument("--timeout", type=int, default=None, help="Command timeout in seconds (default: configured default)")
+    pex.add_argument("command", nargs=argparse.REMAINDER, help="Command to analyze (prefix with --)")
+    pex.set_defaults(func=_cmd_explain)
 
     # slot
     pslot = sub.add_parser("slot", help="Run a command locally inside Boxlane's flock concurrency gate")
@@ -383,6 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # doctor
     pd = sub.add_parser("doctor", help="Diagnose Boxlane environment, providers, and agent hooks")
+    pd.add_argument("--json", action="store_true", help="Output machine-readable JSON diagnostics")
     pd.set_defaults(func=_cmd_doctor)
 
     # ui

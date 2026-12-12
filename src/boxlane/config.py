@@ -48,11 +48,15 @@ def _normalize_lane(raw: dict[str, Any], index: int) -> dict[str, Any]:
     lane["id"] = safe_key(lid)
     lane.setdefault("label", provider.replace("-", " ").title())
     lane["enabled"] = bool(lane.get("enabled", True))
-    lane["max_timeout_sec"] = int(lane.get("max_timeout_sec", 600))
+    raw_max_t = lane.get("max_timeout_sec")
+    lane["max_timeout_sec"] = max(5, min(86400, int(600 if raw_max_t is None else raw_max_t)))
     lane["supports_docker"] = bool(lane.get("supports_docker", False))
     lane["supports_browser"] = bool(lane.get("supports_browser", True))
-    lane["browser_slots"] = int(lane.get("browser_slots", 1 if lane["supports_browser"] else 0))
-    lane["job_slots"] = int(lane.get("job_slots", 2))
+    default_browser_slots = 1 if lane["supports_browser"] else 0
+    raw_browser_slots = lane.get("browser_slots")
+    lane["browser_slots"] = max(0, min(64, int(default_browser_slots if raw_browser_slots is None else raw_browser_slots)))
+    raw_job_slots = lane.get("job_slots")
+    lane["job_slots"] = max(1, min(64, int(2 if raw_job_slots is None else raw_job_slots)))
     return lane
 
 

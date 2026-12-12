@@ -193,6 +193,36 @@ def _quotes_balanced(text: str) -> bool:
     return not in_sq and not in_dq and not esc
 
 
+def _strip_quoted(text: str) -> str:
+    """Replace single- and double-quoted segments with spaces so quoted `>` isn't treated as a shell redirect."""
+    out: list[str] = []
+    in_sq = in_dq = esc = False
+    for ch in text:
+        if esc:
+            if not in_dq:
+                out.append(" ")
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            if not in_dq:
+                out.append(" ")
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(" ")
+            continue
+        if not in_sq and not in_dq:
+            out.append(ch)
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
 def _split_trailing_sink(body: str) -> tuple[str, str]:
     m = TRAILING_SINK_RE.search(body)
     if not m:
@@ -224,7 +254,7 @@ def _can_offload_test(body: str, cd_target: str | None, segs: list[str], raw_cmd
         return False
     if cd_target and cd_target.strip("'\"").startswith("/tmp"):
         return False
-    if MUST_STAY_LOCAL_RE.search(body) or LOCAL_REDIRECT_RE.search(body):
+    if MUST_STAY_LOCAL_RE.search(body) or LOCAL_REDIRECT_RE.search(_strip_quoted(body)):
         return False
     heavy = [s for s in segs if HEAVY_OFFLOAD_CMD_RE.match(s)]
     if not heavy:
@@ -239,7 +269,7 @@ def _can_offload_browser(body: str, cd_target: str | None, segs: list[str], raw_
         return False
     if cd_target and cd_target.strip("'\"").startswith("/tmp"):
         return False
-    if MUST_STAY_LOCAL_RE.search(body) or LOCAL_REDIRECT_RE.search(body):
+    if MUST_STAY_LOCAL_RE.search(body) or LOCAL_REDIRECT_RE.search(_strip_quoted(body)):
         return False
     bsegs = [s for s in segs if BROWSER_CMD_RE.match(s)]
     return bool(bsegs) and all(BROWSER_OFFLOAD_VERB_RE.search(s) for s in bsegs)
@@ -277,8 +307,22 @@ def explain_rewrite(
     *,
     custom_rules: tuple[list[str], list[str]] | dict[str, Any] | None = None,
     boxlane_cmd: str | None = None,
+    hooks_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Analyze a shell command and return decision, rewritten command, and step-by-step rule trace."""
+    loaded_settings: dict[str, Any] | None = None
+    if hooks_enabled is not None:
+        effective_hooks_enabled = bool(hooks_enabled)
+    elif custom_rules is None:
+        try:
+            loaded_settings = config.load_config().get("settings") or {}
+        except Exception:
+            loaded_settings = {}
+        effective_hooks_enabled = bool(loaded_settings.get("auto_offload_hooks", True))
+    else:
+        effective_hooks_enabled = True
+    hooks_paused = not effective_hooks_enabled
+
     stripped = (cmd or "").strip()
     steps: list[str] = []
     if not stripped:
@@ -292,6 +336,7 @@ def explain_rewrite(
             "trailing_sink": "",
             "is_browser": False,
             "uses_docker": False,
+            "hooks_paused": hooks_paused,
         }
 
     if ALREADY_ROUTED_RE.search(stripped):
@@ -305,6 +350,7 @@ def explain_rewrite(
             "trailing_sink": "",
             "is_browser": False,
             "uses_docker": False,
+            "hooks_paused": hooks_paused,
         }
     if SKIP_SAFETY_RE.search(stripped):
         return {
@@ -317,6 +363,7 @@ def explain_rewrite(
             "trailing_sink": "",
             "is_browser": False,
             "uses_docker": False,
+            "hooks_paused": hooks_paused,
         }
     if HEREDOC_RE.search(stripped):
         return {
@@ -329,6 +376,7 @@ def explain_rewrite(
             "trailing_sink": "",
             "is_browser": False,
             "uses_docker": False,
+            "hooks_paused": hooks_paused,
         }
 
     prefix = ""
@@ -346,7 +394,11 @@ def explain_rewrite(
         steps.append(f"Preserved trailing log sink outside remote wrap: {sink.strip()}")
 
     if custom_rules is None:
-        custom_offload, custom_local = _custom_rule_lists()
+        if loaded_settings is not None:
+            custom_offload = [str(p).strip() for p in (loaded_settings.get("custom_offload_patterns") or []) if str(p).strip()]
+            custom_local = [str(p).strip() for p in (loaded_settings.get("custom_local_patterns") or []) if str(p).strip()]
+        else:
+            custom_offload, custom_local = _custom_rule_lists()
     elif isinstance(custom_rules, dict):
         custom_offload = [str(p).strip() for p in (custom_rules.get("custom_offload_patterns") or []) if str(p).strip()]
         custom_local = [str(p).strip() for p in (custom_rules.get("custom_local_patterns") or []) if str(p).strip()]
@@ -371,6 +423,7 @@ def explain_rewrite(
             "trailing_sink": sink.strip(),
             "is_browser": False,
             "uses_docker": uses_docker,
+            "hooks_paused": hooks_paused,
         }
 
     offload_pat = _matches_any_pattern(core, custom_offload)
@@ -389,6 +442,7 @@ def explain_rewrite(
             "trailing_sink": sink.strip(),
             "is_browser": matched_browser,
             "uses_docker": uses_docker,
+            "hooks_paused": hooks_paused,
         }
 
     if matched_browser:
@@ -407,6 +461,7 @@ def explain_rewrite(
                 "trailing_sink": sink.strip(),
                 "is_browser": True,
                 "uses_docker": uses_docker,
+                "hooks_paused": hooks_paused,
             }
         steps.append("Requires local host access or explicit no-offload; bounded to local browser slot")
         rewritten = _format_wrapped(prefix, f"{bl} slot browser", core, sink)
@@ -420,6 +475,7 @@ def explain_rewrite(
             "trailing_sink": sink.strip(),
             "is_browser": True,
             "uses_docker": uses_docker,
+            "hooks_paused": hooks_paused,
         }
 
     if matched_test:
@@ -438,6 +494,7 @@ def explain_rewrite(
                 "trailing_sink": sink.strip(),
                 "is_browser": False,
                 "uses_docker": uses_docker,
+                "hooks_paused": hooks_paused,
             }
         if len(segs) == 1 and TARGETED_TEST_RE.search(segs[0]):
             steps.append("Single targeted test file or filter detected; kept fast in local test slot")
@@ -454,6 +511,7 @@ def explain_rewrite(
             "trailing_sink": sink.strip(),
             "is_browser": False,
             "uses_docker": uses_docker,
+            "hooks_paused": hooks_paused,
         }
 
     steps.append("Ordinary shell command (not a heavy build, test, or browser runner)")
@@ -467,6 +525,7 @@ def explain_rewrite(
         "trailing_sink": sink.strip(),
         "is_browser": False,
         "uses_docker": uses_docker,
+        "hooks_paused": hooks_paused,
     }
 
 
@@ -571,6 +630,14 @@ def _harness_targets(base_home: pathlib.Path | None = None) -> list[dict[str, An
     ]
 
 
+def _is_boxlane_hook_entry(entry: Any) -> bool:
+    try:
+        text = json.dumps(entry)
+    except Exception:
+        text = str(entry)
+    return "boxlane-gate" in text or "boxlane gate" in text
+
+
 def _hook_installed_in_file(path: pathlib.Path) -> bool:
     if not path.is_file():
         return False
@@ -625,15 +692,22 @@ def install_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tupl
     if not isinstance(pre, list):
         return False, f"Existing config at {cfg_path} has non-list `hooks.{hook_key}` field"
 
-    if not any("boxlane" in json.dumps(e) for e in pre):
+    if not any(_is_boxlane_hook_entry(e) for e in pre):
         if target["schema"] == "antigravity":
             pre.append({"matcher": "run_command", "command": cmd})
         else:
             pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]})
 
     tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True, f"Installed Boxlane PreToolUse hook for {target['name']} at {cfg_path}"
 
 
@@ -658,10 +732,17 @@ def uninstall_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tu
             if key in hooks:
                 if not isinstance(hooks[key], list):
                     return False, f"Existing config at {cfg_path} has non-list `hooks.{key}` field"
-                hooks[key] = [e for e in hooks[key] if "boxlane" not in json.dumps(e)]
+                hooks[key] = [e for e in hooks[key] if not _is_boxlane_hook_entry(e)]
     tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return True, f"Removed Boxlane hook from {target['name']}"
 
 
@@ -695,7 +776,7 @@ def preview_hook_diff(harness_id: str, base_home: pathlib.Path | None = None) ->
     if not isinstance(pre, list):
         pre = []
         hooks[hook_key] = pre
-    if not any("boxlane" in json.dumps(e) for e in pre):
+    if not any(_is_boxlane_hook_entry(e) for e in pre):
         pre.append(entry)
     return {
         "id": target["id"],
