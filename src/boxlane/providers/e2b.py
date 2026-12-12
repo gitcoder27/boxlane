@@ -56,6 +56,20 @@ def _e2b_command_exit_types() -> tuple[type[BaseException], ...]:
     return tuple(types)
 
 
+def _is_e2b_timeout_exc(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    for mod_name in ("e2b", "e2b.exceptions"):
+        try:
+            mod = __import__(mod_name, fromlist=["TimeoutException"])
+            cls = getattr(mod, "TimeoutException", None)
+            if isinstance(cls, type) and isinstance(exc, cls):
+                return True
+        except Exception:
+            pass
+    return type(exc).__name__ in ("TimeoutException", "TimeoutError", "CommandTimeoutException")
+
+
 class E2BProvider(ProviderDriver):
     meta = ProviderMeta(
         kind="e2b",
@@ -287,6 +301,28 @@ class E2BProvider(ProviderDriver):
                     stdout_text = str(getattr(res, "stdout", "") or "")
                     stderr_text = str(getattr(res, "stderr", "") or "")
                 except Exception as cmd_exc:
+                    if _is_e2b_timeout_exc(cmd_exc):
+                        partial_out = str(getattr(cmd_exc, "stdout", "") or "")
+                        partial_err = str(getattr(cmd_exc, "stderr", "") or "")
+                        if not req.capture_output:
+                            if partial_out and not streamed_out:
+                                sys.stdout.write(partial_out)
+                                sys.stdout.flush()
+                            if partial_err and not streamed_err:
+                                sys.stderr.write(partial_err)
+                                sys.stderr.flush()
+                        dur = round(time.monotonic() - t0, 2)
+                        ledger.record_usage("e2b", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": 124})
+                        return RunResult(
+                            rc=124,
+                            lane_id=lane["id"],
+                            provider="e2b",
+                            instance=sb_name,
+                            duration_sec=dur,
+                            stdout=partial_out if req.capture_output else "",
+                            stderr=partial_err if req.capture_output else "",
+                            reason="command timed out",
+                        )
                     is_cmd_exit = (
                         (bool(cmd_exit_types) and isinstance(cmd_exc, cmd_exit_types))
                         or type(cmd_exc).__name__ == "CommandExitException"
@@ -389,15 +425,13 @@ class E2BProvider(ProviderDriver):
         targets = {instance} if instance else set(self.instances(lane))
         paused: list[str] = []
         try:
-            listed = Sandbox.list(api_key=api_key)
-            items = listed.next_items() if hasattr(listed, "next_items") else list(listed)
-            for item in items:
+            for item in _list_sandboxes(Sandbox, api_key):
                 meta = getattr(item, "metadata", None) or {}
-                bname = meta.get("boxlane_name")
+                bname = str(meta.get("boxlane_name") or "").strip()
                 sid = getattr(item, "sandbox_id", None)
-                if not sid:
+                if not sid or not bname or (targets and bname not in targets):
                     continue
-                if targets and bname and bname not in targets:
+                if "pause" in str(getattr(item, "state", "") or "").lower():
                     continue
                 try:
                     sbx = Sandbox.connect(sid, api_key=api_key)
@@ -405,7 +439,7 @@ class E2BProvider(ProviderDriver):
                         sbx.beta_pause()
                     else:
                         sbx.kill()
-                    paused.append(bname or sid)
+                    paused.append(bname)
                 except Exception:
                     continue
             if paused:
@@ -426,20 +460,41 @@ class E2BProvider(ProviderDriver):
         cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
         pruned: list[str] = []
         try:
-            listed = Sandbox.list(api_key=api_key)
-            items = listed.next_items() if hasattr(listed, "next_items") else list(listed)
-            for item in items:
+            for item in _list_sandboxes(Sandbox, api_key):
                 meta = getattr(item, "metadata", None) or {}
-                bname = meta.get("boxlane_name")
+                bname = str(meta.get("boxlane_name") or "").strip()
                 sid = getattr(item, "sandbox_id", None)
-                if not sid or (targets and bname and bname not in targets):
+                if not sid or not bname or (targets and bname not in targets):
                     continue
+                was_paused = "pause" in str(getattr(item, "state", "") or "").lower()
+                sbx = None
                 try:
                     sbx = Sandbox.connect(sid, api_key=api_key)
                     sbx.commands.run(cmd, timeout=60)
-                    pruned.append(bname or sid)
+                    pruned.append(bname)
                 except Exception:
                     continue
+                finally:
+                    if was_paused and sbx is not None:
+                        with slots.lifecycle_lock(f"e2b-{lane['id']}-{bname}", timeout=30.0) as locked:
+                            if locked:
+                                info = slots.inspect_instance_slots(
+                                    lane["id"],
+                                    bname,
+                                    job_slots=int(lane.get("job_slots", 2)),
+                                    browser_slots=int(lane.get("browser_slots", 1)),
+                                )
+                                if not info["any_busy"]:
+                                    try:
+                                        if hasattr(sbx, "beta_pause"):
+                                            sbx.beta_pause()
+                                        else:
+                                            sbx.kill()
+                                    except Exception:
+                                        try:
+                                            sbx.kill()
+                                        except Exception:
+                                            pass
             if pruned:
                 return True, f"Pruned /srv/offload on E2B sandbox(es): {', '.join(pruned)}"
             return True, "No active E2B sandboxes to prune (ephemeral micro-VMs start clean)"
@@ -452,7 +507,7 @@ class E2BProvider(ProviderDriver):
             return False, "E2B_API_KEY not configured"
         try:
             from e2b import Sandbox  # type: ignore
-            Sandbox.list(api_key=api_key)
+            _list_sandboxes(Sandbox, api_key)
             return True, "E2B API key verified"
         except ImportError:
             return True, "E2B API key saved (install `pip install boxlane[e2b]` to run)"

@@ -203,15 +203,41 @@ class CodespacesProvider(ProviderDriver):
                         return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "codespaces", cs_name, round(time.monotonic() - t0, 2), infra_error=True, reason=msg)
 
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
-                ep = subprocess.run(
-                    [gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-s"],
-                    input=script.encode("utf-8"),
-                    env=env,
-                    stdout=subprocess.PIPE if req.capture_output else None,
-                    stderr=subprocess.PIPE if req.capture_output else None,
-                    timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1800))) + 45,
-                    check=False,
-                )
+                try:
+                    ep = subprocess.run(
+                        [gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-s"],
+                        input=script.encode("utf-8"),
+                        env=env,
+                        stdout=subprocess.PIPE if req.capture_output else None,
+                        stderr=subprocess.PIPE if req.capture_output else None,
+                        timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1800))) + 45,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as to_exc:
+                    dur = round(time.monotonic() - t0, 2)
+                    ledger.record_usage(
+                        "codespaces",
+                        {
+                            "codespace": cs_name,
+                            "duration_sec": dur,
+                            "core_hrs": round((dur / 3600.0) * cores, 5),
+                            "rc": 124,
+                        },
+                    )
+                    out_raw = to_exc.stdout if req.capture_output else b""
+                    err_raw = to_exc.stderr if req.capture_output else b""
+                    out_str = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, (bytes, bytearray)) else (out_raw or "")
+                    err_str = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, (bytes, bytearray)) else (err_raw or "")
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider="codespaces",
+                        instance=cs_name,
+                        duration_sec=dur,
+                        stdout=out_str,
+                        stderr=err_str,
+                        reason="command timed out",
+                    )
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
@@ -237,18 +263,9 @@ class CodespacesProvider(ProviderDriver):
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                     stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                 )
-        except subprocess.TimeoutExpired:
-            return RunResult(
-                rc=124,
-                lane_id=lane["id"],
-                provider="codespaces",
-                instance=cs_name or inst,
-                duration_sec=round(time.monotonic() - t0, 2),
-                reason="command timed out",
-            )
         except Exception as exc:
             health.record(f"codespaces:{lane['id']}", False, str(exc))
-            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "codespaces", inst, round(time.monotonic() - t0, 2), infra_error=True, reason=str(exc))
+            return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "codespaces", cs_name or inst, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
 
     def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
         gh = _gh_bin()

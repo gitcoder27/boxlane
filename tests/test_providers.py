@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import enum
 import io
 import json
 import os
@@ -17,15 +18,16 @@ from typing import Any
 
 import pytest
 
-from boxlane import health, ledger, security, slots, sync
+from boxlane import health, ledger, paths, security, slots, sync
 from boxlane.health import EXIT_INFRA_UNAVAILABLE
+from boxlane.providers import modal as modal_provider_mod
 from boxlane.providers.base import RunRequest
 from boxlane.providers.codespaces import CodespacesProvider
 from boxlane.providers.daytona import DaytonaProvider
 from boxlane.providers.e2b import E2BProvider
 from boxlane.providers.freestyle import FreestyleProvider
 from boxlane.providers.instabox import InstaBoxProvider
-from boxlane.providers.modal import ModalProvider
+from boxlane.providers.modal import MODAL_APP_TEMPLATE, ModalProvider
 from boxlane.providers.simular import SimularBoxProvider
 from boxlane.providers.ssh import SSHProvider
 
@@ -1022,3 +1024,836 @@ def test_instabox_check_ready_cooldown_runway_and_nonblocking_refresh(monkeypatc
 
     assert drv.check_ready(lane_nb, non_blocking=True) == (True, "ready", "worker-nb")
     assert bg_calls["count"] == 2
+
+
+def _read_usage_rows(provider: str) -> list[dict[str, Any]]:
+    ufile = paths.usage_log_path(provider)
+    if not ufile.is_file():
+        return []
+    return [json.loads(line) for line in ufile.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_modal_concurrency_env_precedence_lane_budget_and_template_watchdog(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fake_home = pathlib.Path(os.environ["HOME"])
+    (fake_home / ".modal.toml").write_text(
+        '[work]\ntoken_id = "ak-work"\ntoken_secret = "as-work"\nactive = true\n\n'
+        '[personal]\ntoken_id = "ak-pers"\ntoken_secret = "as-pers"\n',
+        encoding="utf-8",
+    )
+
+    drv = ModalProvider()
+    lane_toml = {"id": "modal-toml-lane", "provider": "modal", "app_name": "boxlane-offload", "local_budget_usd_per_profile": 25.0}
+    lane_explicit = {"id": "modal-cred-lane", "provider": "modal", "app_name": "boxlane-offload", "local_budget_usd_per_profile": 25.0}
+    security.save_credentials("modal-modal-cred-lane", {"token_id": "ak-cred", "token_secret": "as-cred"})
+
+    # 1. Per-lane budget_status isolates usage across each lane's own profiles
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    ledger.record_usage("modal", {"profile": "default", "est_usd": 11.25})
+    ledger.record_usage("modal", {"profile": "work", "est_usd": 7.5})
+    ledger.record_usage("modal", {"profile": "personal", "est_usd": 2.5})
+
+    bud_explicit = drv.budget_status(lane_explicit)
+    bud_toml = drv.budget_status(lane_toml)
+    assert bud_explicit["used"] == 11.25 and bud_explicit["cap"] == 25.0
+    assert bud_toml["used"] == 10.0 and bud_toml["cap"] == 50.0
+
+    # 2. Explicit env tokens (MODAL_TOKEN_ID / MODAL_TOKEN_SECRET) take precedence over ~/.modal.toml
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-env")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-env")
+    monkeypatch.setenv("MODAL_PROFILE", "stale-prof")
+    assert drv.instances(lane_toml) == ["default"]
+    env_for_default = drv._modal_env(lane_toml, "default")
+    assert env_for_default.get("MODAL_TOKEN_ID") == "ak-env"
+    assert env_for_default.get("MODAL_TOKEN_SECRET") == "as-env"
+    assert "MODAL_PROFILE" not in env_for_default
+
+    # 3. Concurrent ModalProvider.run() using modal.Client overlaps outside _MODAL_ENV_LOCK
+    cred_clients: list[tuple[str, str]] = []
+    env_clients: list[dict[str, str | None]] = []
+    hydrated_clients: list[Any] = []
+    barrier = threading.Barrier(2, timeout=3.0)
+    lock_held_during_gen: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        @classmethod
+        def from_credentials(cls, tok_id: str, tok_sec: str) -> "FakeClient":
+            cred_clients.append((tok_id, tok_sec))
+            # Zero os.environ mutation when using from_credentials
+            assert os.environ.get("MODAL_PROFILE") == "stale-prof"
+            return cls(f"cred:{tok_id}")
+
+        @classmethod
+        def from_env(cls) -> "FakeClient":
+            env_clients.append({
+                "MODAL_PROFILE": os.environ.get("MODAL_PROFILE"),
+                "MODAL_TOKEN_ID": os.environ.get("MODAL_TOKEN_ID"),
+                "MODAL_TOKEN_SECRET": os.environ.get("MODAL_TOKEN_SECRET"),
+            })
+            return cls(f"env:{os.environ.get('MODAL_PROFILE')}")
+
+    class FakeConcurrentFn:
+        def __init__(self) -> None:
+            self.client: Any = None
+
+        def hydrate(self, client: Any = None) -> None:
+            self.client = client
+            hydrated_clients.append(client)
+
+        def remote_gen(self, tar_bytes: bytes, slug: str, script: str, pull_specs: Any, timeout: int):
+            lock_held_during_gen.append(modal_provider_mod._MODAL_ENV_LOCK.locked())
+            barrier.wait()
+            yield ("out", f"ran-on-{self.client.tag}\n".encode("utf-8"))
+            yield ("done", {"rc": 0, "artifacts": None})
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Client = FakeClient  # type: ignore[attr-defined]
+    fake_modal.Function = types.SimpleNamespace(from_name=lambda app, name: FakeConcurrentFn())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    proj = tmp_path / "modal-conc"
+    proj.mkdir()
+    (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+    results: list[Any] = [None, None]
+    errors: list[BaseException] = []
+
+    def _worker(idx: int, lane_arg: dict[str, Any], inst: str) -> None:
+        try:
+            results[idx] = drv.run(lane_arg, RunRequest(cmd="pytest", workdir=proj, capture_output=True), instance=inst)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(0, lane_explicit, "default"))
+    t2 = threading.Thread(target=_worker, args=(1, lane_explicit, "default"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors
+    assert all(r is not None and r.rc == 0 for r in results)
+    assert cred_clients == [("ak-cred", "as-cred"), ("ak-cred", "as-cred")]
+    assert len(hydrated_clients) == 2
+    assert lock_held_during_gen == [False, False]
+    assert os.environ.get("MODAL_PROFILE") == "stale-prof"
+
+    # Also verify Client.from_env() path overlaps concurrently for ~/.modal.toml profile
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    barrier = threading.Barrier(2, timeout=3.0)
+    lock_held_during_gen.clear()
+    results = [None, None]
+    t3 = threading.Thread(target=_worker, args=(0, lane_toml, "work"))
+    t4 = threading.Thread(target=_worker, args=(1, lane_toml, "work"))
+    t3.start()
+    t4.start()
+    t3.join(timeout=5.0)
+    t4.join(timeout=5.0)
+    assert not errors
+    assert all(r is not None and r.rc == 0 for r in results)
+    assert len(env_clients) == 2
+    assert all(ec["MODAL_PROFILE"] == "work" and ec["MODAL_TOKEN_ID"] is None for ec in env_clients)
+    assert lock_held_during_gen == [False, False]
+    assert os.environ.get("MODAL_PROFILE") == "stale-prof"
+
+    # 4. MODAL_APP_TEMPLATE uses filter="data" and enforces timeout watchdog -> rc=124 on silent hang
+    rendered = MODAL_APP_TEMPLATE.format(app_name="test-app", volume_name="test-vol")
+    assert 'filter="data"' in rendered
+    assert "threading.Timer" in rendered
+
+    class _StubImage:
+        def apt_install(self, *a: Any, **kw: Any) -> "_StubImage":
+            return self
+
+        def pip_install(self, *a: Any, **kw: Any) -> "_StubImage":
+            return self
+
+        def run_commands(self, *a: Any, **kw: Any) -> "_StubImage":
+            return self
+
+        def env(self, *a: Any, **kw: Any) -> "_StubImage":
+            return self
+
+    class _StubApp:
+        def __init__(self, _name: str):
+            pass
+
+        def function(self, **kw: Any):
+            return lambda fn: fn
+
+    class _StubVol:
+        def commit(self) -> None:
+            pass
+
+    stub_modal = types.ModuleType("modal")
+    stub_modal.App = _StubApp  # type: ignore[attr-defined]
+    stub_modal.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: _StubVol())  # type: ignore[attr-defined]
+    stub_modal.Image = types.SimpleNamespace(debian_slim=lambda **kw: _StubImage())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", stub_modal)
+
+    ns: dict[str, Any] = {}
+    exec(compile(rendered, "<modal_app_template>", "exec"), ns)
+    ns["CACHE_ROOT"] = str(tmp_path / "modal-cache")
+
+    # Verify watchdog kills silent hanging command cleanly with rc=124
+    recorded_waits: list[float] = []
+    real_timer = threading.Timer
+
+    class _FastTimer:
+        def __init__(self, interval: float, fn: Any):
+            recorded_waits.append(interval)
+            self._inner = real_timer(0.15, fn)
+            self.daemon = True
+
+        def start(self) -> None:
+            self._inner.daemon = self.daemon
+            self._inner.start()
+
+        def cancel(self) -> None:
+            self._inner.cancel()
+
+    fake_threading = types.SimpleNamespace(Event=threading.Event, Timer=_FastTimer)
+    ns["threading"] = fake_threading
+    t_hang = time.monotonic()
+    events = list(ns["run_job"](b"", "hang", "sleep 30\n", None, 1))
+    assert (time.monotonic() - t_hang) < 3.0
+    assert recorded_waits == [10]
+    done_ev = [p for k, p in events if k == "done"]
+    assert len(done_ev) == 1 and done_ev[0]["rc"] == 124
+
+    # Verify filter="data" blocks path-traversal tarball entries
+    bad_buf = io.BytesIO()
+    with tarfile.open(fileobj=bad_buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("../boxlane_traversal_escape.txt")
+        payload = b"escaped"
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    with pytest.raises(Exception):
+        list(ns["run_job"](bad_buf.getvalue(), "evil", "echo hi\n", None, 10))
+    assert not pathlib.Path("/tmp/boxlane_traversal_escape.txt").exists()
+
+
+def test_e2b_pause_prune_isolation_pagination_test_connection_and_timeout(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    proj = tmp_path / "e2b-proj"
+    proj.mkdir()
+    (proj / "a.txt").write_text("hello", encoding="utf-8")
+    lane = {"id": "e2b-safe", "provider": "e2b", "sandboxes": ["sb-1", "sb-2"], "job_slots": 2, "browser_slots": 1}
+    security.save_credentials("e2b-e2b-safe", {"api_key": "e2b_valid_key"})
+
+    class TimeoutException(Exception):
+        def __init__(self, msg: str = "timed out", stdout: str = "", stderr: str = ""):
+            super().__init__(msg)
+            self.stdout = stdout
+            self.stderr = stderr
+
+    pages_by_call: list[list[Any]] = []
+    connected_ids: list[str] = []
+    paused_ids: list[str] = []
+    killed_ids: list[str] = []
+    pruned_ids: list[str] = []
+    fail_prune_for: set[str] = set()
+    next_items_calls = 0
+    exec_mode = {"kind": "timeout"}
+
+    class FakePaginator:
+        def __init__(self, pages: list[list[Any]], api_key: str):
+            self._pages = [list(p) for p in pages]
+            self._idx = 0
+            self._api_key = api_key
+
+        @property
+        def has_next(self) -> bool:
+            return self._idx < len(self._pages)
+
+        def next_items(self) -> list[Any]:
+            nonlocal next_items_calls
+            next_items_calls += 1
+            if self._api_key == "e2b_bad_key":
+                raise RuntimeError("401 Unauthorized: invalid API key")
+            if self._idx >= len(self._pages):
+                return []
+            batch = self._pages[self._idx]
+            self._idx += 1
+            return batch
+
+    class FakeSandbox:
+        def __init__(self, sid: str):
+            self.sandbox_id = sid
+            self.files = types.SimpleNamespace(write=lambda path, data: None)
+            self.commands = self
+
+        def run(self, cmd: str, timeout: int = 60, on_stdout: Any = None, on_stderr: Any = None) -> Any:
+            if "rm -rf /srv/offload" in cmd or "find /srv/offload" in cmd:
+                pruned_ids.append(self.sandbox_id)
+                if self.sandbox_id in fail_prune_for:
+                    raise RuntimeError("prune exec boom")
+                return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+            if "tar -xzf" in cmd:
+                if exec_mode["kind"] == "sync_timeout":
+                    raise TimeoutException("sync timed out")
+                return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+            if exec_mode["kind"] == "timeout":
+                raise TimeoutException("command timed out", stdout="partial-out\n", stderr="partial-err\n")
+            return types.SimpleNamespace(exit_code=0, stdout="ok\n", stderr="")
+
+        def set_timeout(self, timeout: int) -> None:
+            pass
+
+        def beta_pause(self) -> None:
+            paused_ids.append(self.sandbox_id)
+
+        def kill(self) -> None:
+            killed_ids.append(self.sandbox_id)
+
+        @classmethod
+        def list(cls, api_key: str = "", **kw: Any) -> FakePaginator:
+            return FakePaginator(pages_by_call, api_key)
+
+        @classmethod
+        def connect(cls, sid: str, api_key: str = "", timeout: int = 60) -> "FakeSandbox":
+            connected_ids.append(sid)
+            return cls(sid)
+
+        @classmethod
+        def create(cls, **kw: Any) -> "FakeSandbox":
+            return cls("sbx-created")
+
+    fake_e2b = types.ModuleType("e2b")
+    fake_e2b_exc = types.ModuleType("e2b.exceptions")
+    fake_e2b_exc.TimeoutException = TimeoutException  # type: ignore[attr-defined]
+    fake_e2b.Sandbox = FakeSandbox  # type: ignore[attr-defined]
+    fake_e2b.exceptions = fake_e2b_exc  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "e2b", fake_e2b)
+    monkeypatch.setitem(sys.modules, "e2b.exceptions", fake_e2b_exc)
+
+    drv = E2BProvider()
+
+    # 1. pause() paginates across multiple pages and NEVER touches foreign or other-lane sandboxes
+    pages_by_call[:] = [
+        [
+            types.SimpleNamespace(sandbox_id="sbx-foreign", metadata={}, state="running"),
+            types.SimpleNamespace(sandbox_id="sbx-foreign-none", metadata=None, state="running"),
+            types.SimpleNamespace(sandbox_id="sbx-other-lane", metadata={"boxlane_name": "sb-other"}, state="running"),
+            types.SimpleNamespace(sandbox_id="sbx-1", metadata={"boxlane_name": "sb-1"}, state="running"),
+        ],
+        [
+            types.SimpleNamespace(sandbox_id="sbx-2", metadata={"boxlane_name": "sb-2"}, state="paused"),
+            types.SimpleNamespace(sandbox_id="sbx-page2-foreign", metadata={}, state="running"),
+        ],
+    ]
+    ok_p, msg_p = drv.pause(lane)
+    assert ok_p is True and "sb-1" in msg_p
+    assert connected_ids == ["sbx-1"]
+    assert paused_ids == ["sbx-1"]
+    assert killed_ids == []
+
+    # 2. prune() ignores non-Boxlane sandboxes, paginates, and re-pauses woken paused sandboxes in finally:
+    connected_ids.clear()
+    paused_ids.clear()
+    pruned_ids.clear()
+    ok_pr, msg_pr = drv.prune(lane, prune_all=True)
+    assert ok_pr is True and "sb-1" in msg_pr and "sb-2" in msg_pr
+    assert connected_ids == ["sbx-1", "sbx-2"]
+    assert pruned_ids == ["sbx-1", "sbx-2"]
+    # Only sbx-2 (was_paused=True) is re-paused; sbx-1 was already running; foreign sandboxes untouched
+    assert paused_ids == ["sbx-2"]
+
+    # Even if prune exec raises on a paused sandbox, finally: still re-pauses it when idle
+    connected_ids.clear()
+    paused_ids.clear()
+    pruned_ids.clear()
+    fail_prune_for.add("sbx-2")
+    ok_pr2, _ = drv.prune(lane, prune_all=False, instance="sb-2")
+    assert ok_pr2 is True
+    assert connected_ids == ["sbx-2"]
+    assert paused_ids == ["sbx-2"]
+    fail_prune_for.clear()
+
+    # If a peer slot on sb-2 is busy during prune(), finally: must NOT re-pause sb-2
+    peer_lease = slots.try_acquire_slot(
+        lane_id="e2b-safe",
+        provider="e2b",
+        instance="sb-2",
+        is_browser=False,
+        job_slots=2,
+        browser_slots=1,
+        cwd=str(proj),
+        cmd="pytest",
+    )
+    assert peer_lease is not None
+    try:
+        connected_ids.clear()
+        paused_ids.clear()
+        ok_pr3, _ = drv.prune(lane, prune_all=False, instance="sb-2")
+        assert ok_pr3 is True
+        assert connected_ids == ["sbx-2"]
+        assert paused_ids == []
+    finally:
+        peer_lease.release()
+
+    # 3. test_connection() consumes lazy Sandbox.list paginator and rejects invalid API keys
+    next_items_calls = 0
+    ok_good, _ = drv.test_connection(lane)
+    assert ok_good is True and next_items_calls >= 1
+
+    security.save_credentials("e2b-e2b-safe", {"api_key": "e2b_bad_key"})
+    next_items_calls = 0
+    ok_bad, err_bad = drv.test_connection(lane)
+    assert ok_bad is False and "401" in err_bad and next_items_calls == 1
+    security.save_credentials("e2b-e2b-safe", {"api_key": "e2b_valid_key"})
+
+    # 4. Command TimeoutException -> rc=124, infra_error=False, partial output flushed, usage billed, breaker untripped
+    paused_ids.clear()
+    exec_mode["kind"] = "timeout"
+    res_to = drv.run(lane, RunRequest(cmd="sleep 99", workdir=proj, capture_output=False), instance="sb-1")
+    assert res_to.rc == 124
+    assert res_to.infra_error is False
+    assert res_to.reason == "command timed out"
+    assert health.check("e2b:e2b-safe:sb-1")[0] is True
+    cap = capsys.readouterr()
+    assert "partial-out\n" in cap.out
+    assert "partial-err\n" in cap.err
+    rows = _read_usage_rows("e2b")
+    assert len(rows) == 1 and rows[0]["rc"] == 124 and rows[0]["sandbox"] == "sb-1"
+    assert "sbx-1" in paused_ids
+
+    # 5. Sync TimeoutException -> EXIT_INFRA_UNAVAILABLE, infra_error=True, breaker tripped
+    exec_mode["kind"] = "sync_timeout"
+    res_sync_to = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, capture_output=True), instance="sb-1")
+    assert res_sync_to.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync_to.infra_error is True
+    assert health.check("e2b:e2b-safe:sb-1")[0] is False
+
+
+def test_daytona_enum_state_bash_heredoc_timeout_and_prune_finally(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    proj = tmp_path / "dt-proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+    lane = {"id": "dt-r2", "provider": "daytona", "sandbox": "dt-1", "job_slots": 2, "browser_slots": 1}
+    security.save_credentials("daytona-dt-r2", {"api_key": "dtn_r2_key"})
+
+    class SandboxState(enum.Enum):
+        STARTED = "started"
+        STOPPED = "stopped"
+
+    class DaytonaTimeoutError(Exception):
+        def __init__(self, msg: str = "timed out", result: str = ""):
+            super().__init__(msg)
+            self.result = result
+
+    starts = 0
+    stops = 0
+    seen_cmds: list[str] = []
+    mode = {"state": SandboxState.STARTED, "exec": "ok"}
+
+    class FakeSB:
+        name = "dt-1"
+
+        def __init__(self) -> None:
+            self.state = mode["state"]
+            self.fs = types.SimpleNamespace(upload_file=lambda data, path: None)
+            self.process = self
+
+        def exec(self, cmd: str, timeout: int = 60) -> Any:
+            seen_cmds.append(cmd)
+            if "tar -xzf" in cmd:
+                if mode["exec"] == "sync_timeout":
+                    raise DaytonaTimeoutError("sync timed out")
+                return types.SimpleNamespace(exit_code=0, result="")
+            if "rm -rf /srv/offload" in cmd or "find /srv/offload" in cmd:
+                if mode["exec"] == "prune_boom":
+                    raise RuntimeError("prune failed")
+                return types.SimpleNamespace(exit_code=0, result="")
+            if mode["exec"] == "cmd_timeout":
+                raise DaytonaTimeoutError("command timed out", result="dt-partial\n")
+            return types.SimpleNamespace(exit_code=0, result="dt-ok\n")
+
+    class FakeAPI:
+        def list(self) -> list[Any]:
+            return [FakeSB()]
+
+        def start(self, sb: Any, timeout: int = 60) -> None:
+            nonlocal starts
+            starts += 1
+            sb.state = SandboxState.STARTED
+
+        def stop(self, sb: Any, timeout: int = 45) -> None:
+            nonlocal stops
+            stops += 1
+            sb.state = SandboxState.STOPPED
+
+    fake_daytona = types.ModuleType("daytona")
+    fake_daytona.Daytona = lambda cfg: types.SimpleNamespace(v0=FakeAPI())  # type: ignore[attr-defined]
+    fake_daytona.DaytonaConfig = lambda api_key="": types.SimpleNamespace(api_key=api_key)  # type: ignore[attr-defined]
+    fake_daytona.DaytonaTimeoutError = DaytonaTimeoutError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "daytona", fake_daytona)
+
+    drv = DaytonaProvider()
+
+    # 1. Enum SandboxState.STARTED skips api.start() AND exec wraps script in bash -s heredoc
+    res = drv.run(lane, RunRequest(cmd="echo ok", workdir=proj, no_sync=True, capture_output=True), instance="dt-1")
+    assert res.rc == 0
+    assert starts == 0
+    assert stops == 1
+    assert len(seen_cmds) == 1
+    wrapped = seen_cmds[0]
+    assert wrapped.startswith("bash -s <<'__BOXLANE_SCRIPT_")
+    # Execute wrapped heredoc via POSIX /bin/sh to verify set -uo pipefail runs under bash (not dash)
+    sh_test_script = wrapped.replace(f"/srv/offload/{sync.slugify_project(proj)}", str(tmp_path / "sh-dir"))
+    p_sh = subprocess.run(["/bin/sh", "-c", sh_test_script], capture_output=True, text=True, check=False)
+    assert p_sh.returncode == 0, p_sh.stderr
+    assert "ok" in p_sh.stdout
+
+    # 2. Command timeout -> rc=124, infra_error=False, usage recorded, breaker untripped, sandbox stopped
+    mode["state"] = SandboxState.STOPPED
+    mode["exec"] = "cmd_timeout"
+    res_to = drv.run(lane, RunRequest(cmd="sleep 99", workdir=proj, no_sync=True, capture_output=True), instance="dt-1")
+    assert res_to.rc == 124
+    assert res_to.infra_error is False
+    assert res_to.reason == "command timed out"
+    assert res_to.stdout == "dt-partial\n"
+    assert health.check("daytona:dt-r2:dt-1")[0] is True
+    assert starts == 1
+    assert stops == 2
+    dt_rows = _read_usage_rows("daytona")
+    assert any(r["rc"] == 124 for r in dt_rows)
+
+    # 3. Sync timeout -> EXIT_INFRA_UNAVAILABLE, infra_error=True, breaker tripped
+    mode["exec"] = "sync_timeout"
+    res_sync_to = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, capture_output=True), instance="dt-1")
+    assert res_sync_to.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync_to.infra_error is True
+    assert health.check("daytona:dt-r2:dt-1")[0] is False
+
+    # 4. prune() stops sandbox in finally: even when sb.process.exec raises, and respects Enum STARTED state
+    starts = 0
+    stops = 0
+    mode["state"] = SandboxState.STOPPED
+    mode["exec"] = "prune_boom"
+    ok_pr, err_pr = drv.prune(lane, prune_all=True)
+    assert ok_pr is False and "prune failed" in err_pr
+    assert starts == 1 and stops == 1
+
+    starts = 0
+    stops = 0
+    mode["state"] = SandboxState.STARTED
+    mode["exec"] = "ok"
+    ok_pr2, _ = drv.prune(lane, prune_all=False)
+    assert ok_pr2 is True
+    assert starts == 0 and stops == 0
+
+
+def test_simular_sync_sentinel_timeout_billing_and_prune_hibernate(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    proj = tmp_path / "sim-r2"
+    proj.mkdir()
+    (proj / "a.txt").write_text("hi", encoding="utf-8")
+    lane = {"id": "sim-r2", "provider": "simular", "box": "main", "max_timeout_sec": 1200, "credits_per_hour": 200.0}
+    security.save_credentials("simular-sim-r2", {"api_key": "sbx_r2_key"})
+
+    hibernated = 0
+    exec_called = 0
+    mode = {"sync": "bad_rc", "exec": "timeout_exc"}
+
+    def fake_mcp(api_key: str, tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> tuple[bool, Any]:
+        nonlocal hibernated, exec_called
+        if tool_name == "box_ensure":
+            return True, {"ok": True}
+        if tool_name == "box_hibernate":
+            hibernated += 1
+            return True, {"ok": True}
+        cmd = arguments["command"]
+        if "__BOXLANE_SYNC_RC__=" in cmd:
+            if mode["sync"] == "bad_rc":
+                return True, {"content": [{"text": "tar: invalid gzip\n__BOXLANE_SYNC_RC__=2\n"}]}
+            if mode["sync"] == "missing_sentinel":
+                return True, {"content": [{"text": "killed"}]}
+            return True, {"content": [{"text": "\n__BOXLANE_SYNC_RC__=0\n"}]}
+        if "__BOXLANE_RC__=" in cmd:
+            exec_called += 1
+            if mode["exec"] == "timeout_exc":
+                raise TimeoutError("read timed out")
+            if mode["exec"] == "timeout_msg":
+                return False, "Shell command timed out after 10s"
+            if mode["exec"] == "timeout_504":
+                return False, "HTTP 504: Gateway Timeout"
+            return True, {"content": [{"text": "ok\n__BOXLANE_RC__=0\n"}]}
+        if "rm -rf /workspace/offload" in cmd or "find /workspace/offload" in cmd:
+            if mode.get("prune_fail"):
+                return False, "prune error"
+            return True, {"content": [{"text": ""}]}
+        return True, {"content": [{"text": ""}]}
+
+    monkeypatch.setattr("boxlane.providers.simular._mcp_call", fake_mcp)
+    drv = SimularBoxProvider()
+
+    # 1. Sync non-zero __BOXLANE_SYNC_RC__ caught even when MCP shell returns ok_s=True
+    res_sync = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, capture_output=True), instance="main")
+    assert res_sync.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync.infra_error is True
+    assert exec_called == 0
+    assert health.check("simular:sim-r2:main")[0] is False
+    assert hibernated == 1
+
+    # Missing sentinel during sync also fails as infra error
+    health.reset("simular:sim-r2:main")
+    mode["sync"] = "missing_sentinel"
+    res_sync2 = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, capture_output=True), instance="main")
+    assert res_sync2.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_sync2.infra_error is True
+    assert health.check("simular:sim-r2:main")[0] is False
+    assert hibernated == 2
+
+    # 2. Command timeout via TimeoutError -> rc=124, infra_error=False, usage recorded, breaker untripped
+    health.reset("simular:sim-r2:main")
+    mode["sync"] = "ok"
+    mode["exec"] = "timeout_exc"
+    res_to1 = drv.run(lane, RunRequest(cmd="sleep 99", workdir=proj, no_sync=True, timeout_sec=10), instance="main")
+    assert res_to1.rc == 124
+    assert res_to1.infra_error is False
+    assert res_to1.reason == "command timed out"
+    assert health.check("simular:sim-r2:main")[0] is True
+    assert hibernated == 3
+
+    # 3. Command timeout via MCP "timed out" message -> rc=124, infra_error=False, usage recorded, breaker untripped
+    mode["exec"] = "timeout_msg"
+    res_to2 = drv.run(lane, RunRequest(cmd="sleep 99", workdir=proj, no_sync=True, timeout_sec=10), instance="main")
+    assert res_to2.rc == 124
+    assert res_to2.infra_error is False
+    assert health.check("simular:sim-r2:main")[0] is True
+    assert hibernated == 4
+
+    sim_rows = _read_usage_rows("simular")
+    assert len(sim_rows) == 2 and all(r["rc"] == 124 for r in sim_rows)
+
+    # HTTP 504 Gateway Timeout is an infra error, not a user command timeout
+    mode["exec"] = "timeout_504"
+    res_504 = drv.run(lane, RunRequest(cmd="echo hi", workdir=proj, no_sync=True), instance="main")
+    assert res_504.rc == EXIT_INFRA_UNAVAILABLE
+    assert res_504.infra_error is True
+    assert health.check("simular:sim-r2:main")[0] is False
+    assert hibernated == 5
+
+    # 4. prune() always hibernates idle box in finally: (both on success and failure)
+    ok_pr, _ = drv.prune(lane, prune_all=True)
+    assert ok_pr is True and hibernated == 6
+    mode["prune_fail"] = True
+    ok_pr2, _ = drv.prune(lane, prune_all=False)
+    assert ok_pr2 is False and hibernated == 7
+
+
+def test_phase_aware_timeouts_and_ssh_fast_fail_pull(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    proj = tmp_path / "phase-proj"
+    proj.mkdir()
+    (proj / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+    # 1. Freestyle: start / fs-write / sync timeouts -> EXIT_INFRA_UNAVAILABLE + breaker tripped;
+    #    user command timeout -> rc=124 + usage recorded + breaker untripped
+    monkeypatch.setattr("boxlane.providers.freestyle._freestyle_bin", lambda: "/usr/local/bin/freestyle")
+    fs_lane = {"id": "fs-phase", "provider": "freestyle", "vms": ["vm-1"], "max_timeout_sec": 1200}
+    security.save_credentials("freestyle-fs-phase", {"api_key": "fs_phase_key"})
+    fs_drv = FreestyleProvider()
+
+    for fail_phase in ("start", "fs_write", "sync"):
+        health.reset("freestyle:fs-phase:vm-1")
+        seen_local_tars: list[str] = []
+
+        def fake_fs_phase(cmd: list[str], _phase: str = fail_phase, _tars: list[str] = seen_local_tars, **kw: Any) -> subprocess.CompletedProcess[Any]:
+            if _phase == "start" and cmd[1:3] == ["vm", "start"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+            if cmd[1:4] == ["vm", "fs", "write"]:
+                _tars.append(cmd[6])
+                if _phase == "fs_write":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=140)
+            if _phase == "sync" and cmd[1:3] == ["vm", "exec"] and "tar -xzf" in cmd[-1]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=140)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_fs_phase)
+        r = fs_drv.run(fs_lane, RunRequest(cmd="pytest", workdir=proj), instance="vm-1")
+        assert r.rc == EXIT_INFRA_UNAVAILABLE, fail_phase
+        assert r.infra_error is True, fail_phase
+        assert health.check("freestyle:fs-phase:vm-1")[0] is False, fail_phase
+        for t in seen_local_tars:
+            assert not pathlib.Path(t).exists()
+
+    health.reset("freestyle:fs-phase:vm-1")
+
+    def fake_fs_cmd_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[1:3] == ["vm", "exec"] and "tar -xzf" not in cmd[-1]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_fs_cmd_to)
+    r_fs_to = fs_drv.run(fs_lane, RunRequest(cmd="sleep 99", workdir=proj, timeout_sec=10), instance="vm-1")
+    assert r_fs_to.rc == 124
+    assert r_fs_to.infra_error is False
+    assert health.check("freestyle:fs-phase:vm-1")[0] is True
+    fs_rows = _read_usage_rows("freestyle")
+    assert len(fs_rows) == 1 and fs_rows[0]["rc"] == 124 and fs_rows[0]["vm"] == "vm-1"
+
+    # 2. Codespaces: create / sync timeouts -> EXIT_INFRA_UNAVAILABLE + breaker tripped;
+    #    user command timeout -> rc=124 + usage recorded + breaker untripped
+    monkeypatch.setattr("boxlane.providers.codespaces._gh_bin", lambda: "/usr/bin/gh")
+    cs_lane = {"id": "cs-phase", "provider": "codespaces", "repo": "org/dev", "machine": "standardLinux32gb"}
+    cs_drv = CodespacesProvider()
+
+    def fake_cs_create_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[1:3] == ["cs", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["cs", "create"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=180)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_cs_create_to)
+    r_cs_cr = cs_drv.run(cs_lane, RunRequest(cmd="pytest", workdir=proj))
+    assert r_cs_cr.rc == EXIT_INFRA_UNAVAILABLE and r_cs_cr.infra_error is True
+    assert health.check("codespaces:cs-phase")[0] is False
+
+    health.reset("codespaces:cs-phase")
+
+    def fake_cs_sync_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[1:3] == ["cs", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"name": "cs-1", "state": "Available"}]), stderr="")
+        if "tar -xzf" in cmd[-1]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=140)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_cs_sync_to)
+    r_cs_sy = cs_drv.run(cs_lane, RunRequest(cmd="pytest", workdir=proj))
+    assert r_cs_sy.rc == EXIT_INFRA_UNAVAILABLE and r_cs_sy.infra_error is True
+    assert health.check("codespaces:cs-phase")[0] is False
+
+    health.reset("codespaces:cs-phase")
+
+    def fake_cs_cmd_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[1:3] == ["cs", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"name": "cs-1", "state": "Available"}]), stderr="")
+        if cmd[-2:] == ["bash", "-s"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_cs_cmd_to)
+    r_cs_to = cs_drv.run(cs_lane, RunRequest(cmd="sleep 99", workdir=proj, timeout_sec=10))
+    assert r_cs_to.rc == 124 and r_cs_to.infra_error is False
+    assert health.check("codespaces:cs-phase")[0] is True
+    cs_rows = _read_usage_rows("codespaces")
+    assert len(cs_rows) == 1 and cs_rows[0]["rc"] == 124 and cs_rows[0]["codespace"] == "cs-1"
+
+    # 3. InstaBox: sync timeout -> EXIT_INFRA_UNAVAILABLE + breaker tripped; exec timeout -> rc=124 + untripped
+    monkeypatch.setattr("boxlane.providers.instabox._instabox_bin", lambda: "/usr/bin/instabox")
+    ib_lane = {"id": "ib-phase", "provider": "instabox", "box": "worker-p"}
+    ib_drv = InstaBoxProvider()
+
+    def fake_ib_sync_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "tar -xzf" in cmd[-1]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=140)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_ib_sync_to)
+    r_ib_sy = ib_drv.run(ib_lane, RunRequest(cmd="pytest", workdir=proj))
+    assert r_ib_sy.rc == EXIT_INFRA_UNAVAILABLE and r_ib_sy.infra_error is True
+    assert health.check("instabox:ib-phase:worker-p")[0] is False
+
+    health.reset("instabox:ib-phase:worker-p")
+
+    def fake_ib_cmd_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[-2:] == ["bash", "-s"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_ib_cmd_to)
+    r_ib_to = ib_drv.run(ib_lane, RunRequest(cmd="sleep 99", workdir=proj, timeout_sec=10))
+    assert r_ib_to.rc == 124 and r_ib_to.infra_error is False
+    assert health.check("instabox:ib-phase:worker-p")[0] is True
+
+    # 4. SSH: sync timeout -> EXIT_INFRA_UNAVAILABLE + breaker tripped;
+    #    exit 255 -> skips artifact pull subprocess immediately;
+    #    successful pull uses sync.build_pull_pack_cmd(..., base64_output=False)
+    ssh_lane = {"id": "ssh-phase", "provider": "ssh", "host": "10.0.0.9", "user": "ubuntu"}
+    ssh_drv = SSHProvider()
+
+    def fake_ssh_sync_to(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "tar -xzf" in cmd[-1]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh_sync_to)
+    r_ssh_sy = ssh_drv.run(ssh_lane, RunRequest(cmd="pytest", workdir=proj))
+    assert r_ssh_sy.rc == EXIT_INFRA_UNAVAILABLE and r_ssh_sy.infra_error is True
+    assert health.check("ssh:ssh-phase")[0] is False
+
+    # Exit 255 skips artifact pull completely
+    health.reset("ssh:ssh-phase")
+    ssh_255_calls: list[list[str]] = []
+
+    def fake_ssh_255(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        ssh_255_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 255, stdout=b"", stderr=b"Connection closed")
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh_255)
+    r_ssh_255 = ssh_drv.run(
+        ssh_lane,
+        RunRequest(cmd="pytest", workdir=proj, no_sync=True, pull_specs=["out.txt:pulled/out.txt"]),
+    )
+    assert r_ssh_255.rc == EXIT_INFRA_UNAVAILABLE and r_ssh_255.infra_error is True
+    assert health.check("ssh:ssh-phase")[0] is False
+    assert len(ssh_255_calls) == 1
+
+    # Successful pull uses sync.build_pull_pack_cmd(remote_dir, specs, base64_output=False)
+    health.reset("ssh:ssh-phase")
+    pull_buf = io.BytesIO()
+    with tarfile.open(fileobj=pull_buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("pull_0")
+        payload = b"ssh-pulled-artifact"
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    pull_tar_bytes = pull_buf.getvalue()
+
+    pack_calls: list[tuple[str, list[tuple[str, str]], bool]] = []
+    real_build_pull = sync.build_pull_pack_cmd
+
+    def spy_build_pull(remote_dir: str, specs: list[tuple[str, str]], *, base64_output: bool = False) -> str:
+        pack_calls.append((remote_dir, list(specs), base64_output))
+        return real_build_pull(remote_dir, specs, base64_output=base64_output)
+
+    monkeypatch.setattr(sync, "build_pull_pack_cmd", spy_build_pull)
+    ssh_pull_cmds: list[list[str]] = []
+
+    def fake_ssh_ok_pull(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        ssh_pull_cmds.append(list(cmd))
+        if cmd[-2:] == ["bash", "-s"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"ok\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=pull_tar_bytes, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh_ok_pull)
+    r_ssh_ok = ssh_drv.run(
+        ssh_lane,
+        RunRequest(cmd="echo ok", workdir=proj, no_sync=True, pull_specs=["out.txt:pulled/out.txt"], capture_output=True),
+    )
+    assert r_ssh_ok.rc == 0 and r_ssh_ok.infra_error is False
+    assert len(pack_calls) == 1
+    assert pack_calls[0][1] == [("out.txt", "pulled/out.txt")]
+    assert pack_calls[0][2] is False
+    assert len(ssh_pull_cmds) == 2
+    expected_pack_cmd = real_build_pull(pack_calls[0][0], pack_calls[0][1], base64_output=False)
+    assert ssh_pull_cmds[1][-1] == expected_pack_cmd
+    assert (proj / "pulled" / "out.txt").read_bytes() == b"ssh-pulled-artifact"

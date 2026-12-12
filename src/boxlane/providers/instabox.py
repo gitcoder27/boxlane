@@ -292,15 +292,31 @@ class InstaBoxProvider(ProviderDriver):
                     cache_root="/data/caches",
                     playwright_path="/data/ms-playwright",
                 )
-                ep = subprocess.run(
-                    [ib, "exec", box, "--stream", "--stdin", "--timeout", str(timeout), "--", "bash", "-s"],
-                    input=script.encode("utf-8"),
-                    env=env,
-                    stdout=subprocess.PIPE if req.capture_output else None,
-                    stderr=subprocess.PIPE if req.capture_output else None,
-                    timeout=timeout + 30,
-                    check=False,
-                )
+                try:
+                    ep = subprocess.run(
+                        [ib, "exec", box, "--stream", "--stdin", "--timeout", str(timeout), "--", "bash", "-s"],
+                        input=script.encode("utf-8"),
+                        env=env,
+                        stdout=subprocess.PIPE if req.capture_output else None,
+                        stderr=subprocess.PIPE if req.capture_output else None,
+                        timeout=timeout + 30,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as to_exc:
+                    out_raw = to_exc.stdout if req.capture_output else b""
+                    err_raw = to_exc.stderr if req.capture_output else b""
+                    out_str = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, (bytes, bytearray)) else (out_raw or "")
+                    err_str = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, (bytes, bytearray)) else (err_raw or "")
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider="instabox",
+                        instance=box,
+                        duration_sec=round(time.monotonic() - t0, 2),
+                        stdout=out_str,
+                        stderr=err_str,
+                        reason="command timed out",
+                    )
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
@@ -326,15 +342,6 @@ class InstaBoxProvider(ProviderDriver):
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                     stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                 )
-        except subprocess.TimeoutExpired:
-            return RunResult(
-                rc=124,
-                lane_id=lane["id"],
-                provider="instabox",
-                instance=box,
-                duration_sec=round(time.monotonic() - t0, 2),
-                reason="command timed out",
-            )
         except Exception as exc:
             health.record(f"instabox:{lane['id']}:{box}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "instabox", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))

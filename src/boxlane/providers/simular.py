@@ -21,10 +21,11 @@ from boxlane.security import load_credentials
 MCP_URL = "https://mcp.box.simular.ai/mcp"
 _SYNC_B64_CHUNK_SIZE = 48 * 1024
 _RC_SENTINEL_RE = re.compile(r"(?:\r?\n)?__BOXLANE_RC__=(\d+)(?:\r?\n)?")
+_SYNC_RC_SENTINEL_RE = re.compile(r"(?:\r?\n)?__BOXLANE_SYNC_RC__=(\d+)(?:\r?\n)?")
 
 
-def _extract_sentinel_rc(text: str) -> tuple[int | None, str]:
-    matches = list(_RC_SENTINEL_RE.finditer(text))
+def _extract_sentinel_rc(text: str, pattern: re.Pattern[str] = _RC_SENTINEL_RE) -> tuple[int | None, str]:
+    matches = list(pattern.finditer(text))
     if not matches:
         return None, text
     m = matches[-1]
@@ -36,6 +37,13 @@ def _extract_sentinel_rc(text: str) -> tuple[int | None, str]:
     else:
         cleaned = before + after
     return rc, cleaned
+
+
+def _is_simular_timeout_msg(msg: str) -> bool:
+    low = (msg or "").lower()
+    if "504" in low or "gateway timeout" in low:
+        return False
+    return "timed out" in low or "timeout exceeded" in low
 
 
 def _mcp_call(api_key: str, tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> tuple[bool, dict[str, Any] | str]:
@@ -260,11 +268,22 @@ class SimularBoxProvider(ProviderDriver):
                     sync_cmd = (
                         f"( _b64={shlex.quote(remote_b64)}; _tar={shlex.quote(remote_tar)}; "
                         f"trap 'rm -f \"$_b64\" \"$_tar\"' EXIT; "
-                        f"base64 -d \"$_b64\" > \"$_tar\" && rm -f \"$_b64\" && {extract_cmd} )"
+                        f"base64 -d \"$_b64\" > \"$_tar\" && rm -f \"$_b64\" && {extract_cmd} ); "
+                        f"_bl_sync_rc=$?; "
+                        f"printf '\\n__BOXLANE_SYNC_RC__=%d\\n' \"$_bl_sync_rc\""
                     )
                     ok_s, s_res = _mcp_call(key, "shell", {"box": box, "command": sync_cmd, "timeout_s": 120}, timeout=140)
                     if not ok_s:
                         msg = str(s_res)[:200]
+                        health.record(f"simular:{lane['id']}:{box}", False, msg)
+                        return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
+                    if isinstance(s_res, dict):
+                        sync_raw = "\n".join(c.get("text", "") for c in s_res.get("content", []) if isinstance(c, dict))
+                    else:
+                        sync_raw = str(s_res)
+                    sync_rc, sync_out = _extract_sentinel_rc(sync_raw, _SYNC_RC_SENTINEL_RE)
+                    if sync_rc != 0:
+                        msg = (sync_out.strip() or (f"sync exit {sync_rc}" if sync_rc is not None else "sync missing exit sentinel"))[:200]
                         health.record(f"simular:{lane['id']}:{box}", False, msg)
                         return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
 
@@ -277,6 +296,8 @@ class SimularBoxProvider(ProviderDriver):
                     cache_root="/workspace/caches",
                 )
                 eof_tok = f"__BOXLANE_SCRIPT_{uuid.uuid4().hex[:12]}__"
+                while eof_tok in script:
+                    eof_tok = f"__BOXLANE_SCRIPT_{uuid.uuid4().hex[:12]}__"
                 wrapped_script = (
                     f"bash -s <<'{eof_tok}'\n"
                     f"{script.rstrip(chr(10))}\n"
@@ -285,9 +306,32 @@ class SimularBoxProvider(ProviderDriver):
                     f"printf '\\n__BOXLANE_RC__=%d\\n' \"$_bl_rc\"\n"
                 )
                 timeout_s = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200)))
-                ok_e, e_res = _mcp_call(key, "shell", {"box": box, "command": wrapped_script, "timeout_s": timeout_s}, timeout=timeout_s + 30)
+                try:
+                    ok_e, e_res = _mcp_call(key, "shell", {"box": box, "command": wrapped_script, "timeout_s": timeout_s}, timeout=timeout_s + 30)
+                except TimeoutError:
+                    dur = round(time.monotonic() - t0, 2)
+                    ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": 124})
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider="simular",
+                        instance=box,
+                        duration_sec=dur,
+                        reason="command timed out",
+                    )
                 if not ok_e:
                     msg = str(e_res)[:200]
+                    if _is_simular_timeout_msg(msg):
+                        dur = round(time.monotonic() - t0, 2)
+                        ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": 124})
+                        return RunResult(
+                            rc=124,
+                            lane_id=lane["id"],
+                            provider="simular",
+                            instance=box,
+                            duration_sec=dur,
+                            reason="command timed out",
+                        )
                     health.record(f"simular:{lane['id']}:{box}", False, msg)
                     return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, stderr=msg, reason=msg)
                 if isinstance(e_res, dict):
@@ -296,6 +340,21 @@ class SimularBoxProvider(ProviderDriver):
                 else:
                     raw_out = str(e_res)
                 sentinel_rc, text_out = _extract_sentinel_rc(raw_out)
+                if sentinel_rc is None and _is_simular_timeout_msg(raw_out):
+                    if not req.capture_output and text_out:
+                        sys.stdout.write(text_out)
+                        sys.stdout.flush()
+                    dur = round(time.monotonic() - t0, 2)
+                    ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": 124})
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider="simular",
+                        instance=box,
+                        duration_sec=dur,
+                        stdout=text_out if req.capture_output else "",
+                        reason="command timed out",
+                    )
                 rc = 0 if sentinel_rc is None else sentinel_rc
                 if not req.capture_output and text_out:
                     sys.stdout.write(text_out)
@@ -334,8 +393,11 @@ class SimularBoxProvider(ProviderDriver):
             return False, "API key missing"
         box = instance or self.instances(lane)[0]
         cmd = "rm -rf /workspace/offload/* && mkdir -p /workspace/offload" if prune_all else "find /workspace/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
-        ok, res = _mcp_call(key, "shell", {"box": box, "command": cmd, "timeout_s": 60}, timeout=75)
-        return ok, f"Pruned /workspace/offload on `{box}`" if ok else str(res)
+        try:
+            ok, res = _mcp_call(key, "shell", {"box": box, "command": cmd, "timeout_s": 60}, timeout=75)
+            return ok, f"Pruned /workspace/offload on `{box}`" if ok else str(res)
+        finally:
+            self._hibernate_if_idle(lane, box)
 
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
         key = self._api_key(lane)

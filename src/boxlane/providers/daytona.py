@@ -15,6 +15,26 @@ from boxlane.security import load_credentials
 EST_USD_PER_SEC = (4 * 0.0504 + 8 * 0.0162) / 3600.0
 
 
+def _state_name(sb: Any) -> str:
+    st = getattr(sb, "state", "")
+    val = getattr(st, "value", st)
+    return str(val or "").strip().lower()
+
+
+def _is_daytona_timeout_exc(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    for mod_name in ("daytona", "daytona.common.errors", "daytona_sdk"):
+        try:
+            mod = __import__(mod_name, fromlist=["DaytonaTimeoutError"])
+            cls = getattr(mod, "DaytonaTimeoutError", None)
+            if isinstance(cls, type) and isinstance(exc, cls):
+                return True
+        except Exception:
+            pass
+    return "timeout" in type(exc).__name__.lower()
+
+
 class DaytonaProvider(ProviderDriver):
     meta = ProviderMeta(
         kind="daytona",
@@ -152,7 +172,7 @@ class DaytonaProvider(ProviderDriver):
                     sb = next((s for s in sbs if getattr(s, "name", None) == sb_name), None)
                     if sb is None:
                         raise RuntimeError(f"Daytona sandbox `{sb_name}` not found — run `boxlane provider provision {lane['id']}` first")
-                    if str(getattr(sb, "state", "")).lower() != "started":
+                    if _state_name(sb) != "started":
                         api.start(sb, timeout=60)
 
                 if not req.no_sync:
@@ -177,7 +197,35 @@ class DaytonaProvider(ProviderDriver):
                         )
 
                 script = sync.build_remote_exec_script(remote_dir, req.cmd, install_mode=req.install_mode, is_browser=req.is_browser, extra_env=req.extra_env)
-                res = sb.process.exec(script, timeout=min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200))))
+                eof_tok = f"__BOXLANE_SCRIPT_{uuid.uuid4().hex[:12]}__"
+                while eof_tok in script:
+                    eof_tok = f"__BOXLANE_SCRIPT_{uuid.uuid4().hex[:12]}__"
+                wrapped_script = (
+                    f"bash -s <<'{eof_tok}'\n"
+                    f"{script.rstrip(chr(10))}\n"
+                    f"{eof_tok}\n"
+                )
+                exec_timeout = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 1200)))
+                try:
+                    res = sb.process.exec(wrapped_script, timeout=exec_timeout)
+                except Exception as cmd_exc:
+                    if _is_daytona_timeout_exc(cmd_exc):
+                        partial_out = str(getattr(cmd_exc, "result", "") or getattr(cmd_exc, "stdout", "") or "")
+                        if not req.capture_output and partial_out:
+                            sys.stdout.write(partial_out)
+                            sys.stdout.flush()
+                        dur = round(time.monotonic() - t0, 2)
+                        ledger.record_usage("daytona", {"sandbox": sb_name, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": 124})
+                        return RunResult(
+                            rc=124,
+                            lane_id=lane["id"],
+                            provider="daytona",
+                            instance=sb_name,
+                            duration_sec=dur,
+                            stdout=partial_out if req.capture_output else "",
+                            reason="command timed out",
+                        )
+                    raise
                 rc = int(getattr(res, "exit_code", 0))
                 out_text = str(getattr(res, "result", "") or "")
                 if not req.capture_output and out_text:
@@ -285,16 +333,18 @@ class DaytonaProvider(ProviderDriver):
             sb = next((s for s in api.list() if getattr(s, "name", None) == sb_name), None)
             if sb is None:
                 return False, f"Sandbox `{sb_name}` not found"
-            was_stopped = str(getattr(sb, "state", "")).lower() != "started"
+            was_stopped = _state_name(sb) != "started"
             if was_stopped:
                 api.start(sb, timeout=60)
-            cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
-            res = sb.process.exec(cmd, timeout=60)
-            if was_stopped:
-                try:
-                    api.stop(sb, timeout=45)
-                except Exception:
-                    pass
+            try:
+                cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
+                res = sb.process.exec(cmd, timeout=60)
+            finally:
+                if was_stopped:
+                    try:
+                        api.stop(sb, timeout=45)
+                    except Exception:
+                        pass
             if int(getattr(res, "exit_code", 0)) == 0:
                 return True, f"Pruned /srv/offload on Daytona sandbox `{sb_name}`"
             return False, str(getattr(res, "result", "") or "prune failed")[:200]

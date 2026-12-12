@@ -37,7 +37,7 @@ def _is_modal_timeout_exc(exc: BaseException) -> bool:
 
 MODAL_APP_TEMPLATE = '''"""Auto-generated Boxlane 1x-rate Modal Function runner."""
 from __future__ import annotations
-import io, os, pathlib, shlex, shutil, subprocess, tarfile, tempfile, time
+import io, os, pathlib, shlex, shutil, signal, subprocess, tarfile, tempfile, threading, time
 import modal
 
 APP_NAME = "{app_name}"
@@ -76,19 +76,52 @@ def run_job(tar_bytes: bytes, slug: str, script: str, pull_specs: list[str] | No
     try:
         if tar_bytes:
             with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-                tf.extractall(path=str(workdir))
+                tf.extractall(path=str(workdir), filter="data")
         env = os.environ.copy()
         env["PNPM_STORE_DIR"] = f"{{CACHE_ROOT}}/pnpm"
         env["npm_config_cache"] = f"{{CACHE_ROOT}}/npm"
         env["UV_CACHE_DIR"] = f"{{CACHE_ROOT}}/uv"
         env["BUN_INSTALL_CACHE_DIR"] = f"{{CACHE_ROOT}}/bun"
-        proc = subprocess.Popen(["bash", "-s"], cwd=str(workdir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            ["bash", "-s"],
+            cwd=str(workdir),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         assert proc.stdin and proc.stdout
-        proc.stdin.write(script.encode("utf-8"))
-        proc.stdin.close()
-        for chunk in iter(lambda: proc.stdout.read(4096), b""):
-            yield ("out", chunk)
-        rc = proc.wait(timeout=max(10, int(timeout_sec)))
+        wait_sec = max(10, int(timeout_sec))
+        timed_out = threading.Event()
+        def _kill_proc():
+            timed_out.set()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        timer = threading.Timer(wait_sec, _kill_proc)
+        timer.daemon = True
+        timer.start()
+        try:
+            try:
+                proc.stdin.write(script.encode("utf-8"))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            for chunk in iter(lambda: proc.stdout.read(4096), b""):
+                yield ("out", chunk)
+            rc = proc.wait(timeout=wait_sec)
+        except subprocess.TimeoutExpired:
+            _kill_proc()
+            rc = proc.wait()
+        finally:
+            timer.cancel()
+        if timed_out.is_set():
+            rc = 124
         artifacts = None
         if pull_specs:
             buf = io.BytesIO()
@@ -179,7 +212,9 @@ class ModalProvider(ProviderDriver):
 
     def instances(self, lane: dict[str, Any]) -> list[str]:
         creds = self._creds(lane)
-        if creds.get("token_id") and creds.get("token_secret"):
+        if str(creds.get("token_id") or "").strip() and str(creds.get("token_secret") or "").strip():
+            return ["default"]
+        if os.environ.get("MODAL_TOKEN_ID", "").strip() and os.environ.get("MODAL_TOKEN_SECRET", "").strip():
             return ["default"]
         profs = _modal_toml_profiles()
         if profs:
@@ -188,8 +223,8 @@ class ModalProvider(ProviderDriver):
 
     def is_configured(self, lane: dict[str, Any]) -> tuple[bool, str]:
         creds = self._creds(lane)
-        has_token = bool(creds.get("token_id") and creds.get("token_secret"))
-        has_env = bool(os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"))
+        has_token = bool(str(creds.get("token_id") or "").strip() and str(creds.get("token_secret") or "").strip())
+        has_env = bool(os.environ.get("MODAL_TOKEN_ID", "").strip() and os.environ.get("MODAL_TOKEN_SECRET", "").strip())
         has_toml = bool(_modal_toml_profiles())
         if not (has_token or has_env or has_toml):
             return False, "Modal credentials not configured (`modal token set` or add token in UI)"
@@ -199,12 +234,14 @@ class ModalProvider(ProviderDriver):
         cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
         profs = self.instances(lane)
         total_cap = round(cap_per * max(1, len(profs)), 2)
-        total_used, _ = ledger.sum_usage("modal", "est_usd", monthly=True)
+        total_used = 0.0
         any_under = False
         for p in profs:
             p_used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=p)
+            total_used += p_used
             if p_used < cap_per:
                 any_under = True
+        total_used = round(total_used, 4)
         pct = round(100.0 * total_used / total_cap, 1) if total_cap > 0 else None
         return {
             "ok": any_under,
@@ -264,6 +301,44 @@ class ModalProvider(ProviderDriver):
             env.pop("MODAL_PROFILE", None)
         return env
 
+    def _apply_modal_env(self, lane: dict[str, Any], profile: str) -> dict[str, str | None]:
+        old_env = {k: os.environ.get(k) for k in ("MODAL_PROFILE", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")}
+        new_env = self._modal_env(lane, profile)
+        for k in old_env:
+            if k in new_env:
+                os.environ[k] = new_env[k]
+            else:
+                os.environ.pop(k, None)
+        return old_env
+
+    @staticmethod
+    def _restore_modal_env(old_env: dict[str, str | None]) -> None:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _build_modal_client(self, client_cls: Any, lane: dict[str, Any], profile: str) -> Any:
+        creds = self._creds(lane)
+        tok_id = str(creds.get("token_id") or "").strip()
+        tok_sec = str(creds.get("token_secret") or "").strip()
+        if not (tok_id and tok_sec) and (not profile or profile == "default"):
+            env_id = os.environ.get("MODAL_TOKEN_ID", "").strip()
+            env_sec = os.environ.get("MODAL_TOKEN_SECRET", "").strip()
+            if env_id and env_sec:
+                tok_id, tok_sec = env_id, env_sec
+        if tok_id and tok_sec and hasattr(client_cls, "from_credentials"):
+            return client_cls.from_credentials(tok_id, tok_sec)
+        if hasattr(client_cls, "from_env"):
+            with _MODAL_ENV_LOCK:
+                old_env = self._apply_modal_env(lane, profile)
+                try:
+                    return client_cls.from_env()
+                finally:
+                    self._restore_modal_env(old_env)
+        return None
+
     def run(self, lane: dict[str, Any], req: RunRequest, *, instance: str | None = None) -> RunResult:
         t0 = time.monotonic()
         prof = instance or self.instances(lane)[0]
@@ -304,43 +379,50 @@ class ModalProvider(ProviderDriver):
         timeout = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 840)))
 
         stdout_chunks: list[str] = []
+
+        def _stream_fn(fn_obj: Any) -> int:
+            rc_val = 1
+            artifacts = None
+            for kind, payload in fn_obj.remote_gen(tar_bytes, slug, script, req.pull_specs or None, timeout):
+                if kind == "out":
+                    text = payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+                    if req.capture_output:
+                        stdout_chunks.append(text)
+                    else:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+                elif kind == "done" and isinstance(payload, dict):
+                    rc_val = int(payload.get("rc", 1))
+                    artifacts = payload.get("artifacts")
+            if artifacts and req.pull_specs:
+                sync.unpack_pull_tar(artifacts, req.workdir, sync.parse_pull_specs(req.pull_specs))
+            return rc_val
+
         try:
             with lease:
-                with _MODAL_ENV_LOCK:
-                    old_env = {k: os.environ.get(k) for k in ("MODAL_PROFILE", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")}
-                    new_env = self._modal_env(lane, prof)
-                    for k in old_env:
-                        if k in new_env:
-                            os.environ[k] = new_env[k]
-                        else:
-                            os.environ.pop(k, None)
-                    try:
-                        fn = modal.Function.from_name(app_name, "run_job")
-                        rc = 1
-                        artifacts = None
-                        for kind, payload in fn.remote_gen(tar_bytes, slug, script, req.pull_specs or None, timeout):
-                            if kind == "out":
-                                text = payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
-                                if req.capture_output:
-                                    stdout_chunks.append(text)
-                                else:
-                                    sys.stdout.write(text)
-                                    sys.stdout.flush()
-                            elif kind == "done" and isinstance(payload, dict):
-                                rc = int(payload.get("rc", 1))
-                                artifacts = payload.get("artifacts")
-                        if artifacts and req.pull_specs:
-                            sync.unpack_pull_tar(artifacts, req.workdir, sync.parse_pull_specs(req.pull_specs))
-                    finally:
-                        for k, v in old_env.items():
-                            if v is None:
-                                os.environ.pop(k, None)
-                            else:
-                                os.environ[k] = v
+                client_cls = getattr(modal, "Client", None)
+                client = self._build_modal_client(client_cls, lane, prof) if client_cls is not None else None
+                if client is not None:
+                    fn = modal.Function.from_name(app_name, "run_job")
+                    if hasattr(fn, "hydrate"):
+                        try:
+                            fn.hydrate(client=client)
+                        except TypeError:
+                            pass
+                    rc = _stream_fn(fn)
+                else:
+                    with _MODAL_ENV_LOCK:
+                        old_env = self._apply_modal_env(lane, prof)
+                        try:
+                            fn = modal.Function.from_name(app_name, "run_job")
+                            rc = _stream_fn(fn)
+                        finally:
+                            self._restore_modal_env(old_env)
 
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("modal", {"profile": prof, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
-                health.record(f"modal:{lane['id']}", True)
+                if rc != 124:
+                    health.record(f"modal:{lane['id']}", True)
                 return RunResult(
                     rc=rc,
                     lane_id=lane["id"],
@@ -348,6 +430,7 @@ class ModalProvider(ProviderDriver):
                     instance=prof,
                     duration_sec=dur,
                     stdout="".join(stdout_chunks) if req.capture_output else "",
+                    reason="command timed out" if rc == 124 else "",
                 )
         except Exception as exc:
             dur = round(time.monotonic() - t0, 2)

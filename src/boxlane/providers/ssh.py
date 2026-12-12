@@ -199,32 +199,30 @@ class SSHProvider(ProviderDriver):
                     extra_env=req.extra_env,
                     cache_root=f"{remote_root}/_caches",
                 )
-                ep = subprocess.run(
-                    ssh_args + [target, "bash", "-s"],
-                    input=script.encode("utf-8"),
-                    stdout=subprocess.PIPE if req.capture_output else None,
-                    stderr=subprocess.PIPE if req.capture_output else None,
-                    timeout=max(10, int(req.timeout_sec) + 30),
-                    check=False,
-                )
-
-                # 3. Pull requested artifacts even on non-zero exit
-                specs = sync.parse_pull_specs(req.pull_specs)
-                if specs:
-                    pack_lines = [f"cd {shlex.quote(remote_dir)}", "_ptmp=$(mktemp -d)"]
-                    for idx, (remote_rel, _) in enumerate(specs):
-                        pack_lines.append(
-                            f"if [ -e {shlex.quote(remote_rel)} ]; then cp -a {shlex.quote(remote_rel)} \"$_ptmp/pull_{idx}\"; fi"
-                        )
-                    pack_lines.append("tar -czf - -C \"$_ptmp\" . && rm -rf \"$_ptmp\"")
-                    pp = subprocess.run(
-                        ssh_args + [target, " && ".join(pack_lines)],
-                        capture_output=True,
-                        timeout=120,
+                try:
+                    ep = subprocess.run(
+                        ssh_args + [target, "bash", "-s"],
+                        input=script.encode("utf-8"),
+                        stdout=subprocess.PIPE if req.capture_output else None,
+                        stderr=subprocess.PIPE if req.capture_output else None,
+                        timeout=max(10, int(req.timeout_sec) + 30),
                         check=False,
                     )
-                    if pp.returncode == 0 and pp.stdout:
-                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                except subprocess.TimeoutExpired as to_exc:
+                    out_raw = to_exc.stdout if req.capture_output else b""
+                    err_raw = to_exc.stderr if req.capture_output else b""
+                    out_str = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, (bytes, bytearray)) else (out_raw or "")
+                    err_str = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, (bytes, bytearray)) else (err_raw or "")
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider=kind,
+                        instance=inst,
+                        duration_sec=round(time.monotonic() - t0, 2),
+                        stdout=out_str,
+                        stderr=err_str,
+                        reason="command timed out",
+                    )
 
                 if ep.returncode == 255:
                     health.record(f"{kind}:{lane['id']}", False, "SSH transport error (exit 255)")
@@ -238,6 +236,19 @@ class SSHProvider(ProviderDriver):
                         reason="SSH transport error",
                     )
 
+                # 3. Pull requested artifacts even on non-zero exit
+                specs = sync.parse_pull_specs(req.pull_specs)
+                if specs:
+                    pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=False)
+                    pp = subprocess.run(
+                        ssh_args + [target, pack_cmd],
+                        capture_output=True,
+                        timeout=120,
+                        check=False,
+                    )
+                    if pp.returncode == 0 and pp.stdout:
+                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+
                 health.record(f"{kind}:{lane['id']}", True)
                 return RunResult(
                     rc=int(ep.returncode),
@@ -248,15 +259,6 @@ class SSHProvider(ProviderDriver):
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                     stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
                 )
-        except subprocess.TimeoutExpired:
-            return RunResult(
-                rc=124,
-                lane_id=lane["id"],
-                provider=kind,
-                instance=inst,
-                duration_sec=round(time.monotonic() - t0, 2),
-                reason="command timed out",
-            )
         except Exception as exc:
             health.record(f"{kind}:{lane['id']}", False, str(exc))
             return RunResult(

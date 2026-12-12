@@ -230,15 +230,42 @@ class FreestyleProvider(ProviderDriver):
                     cache_root="/srv/caches",
                     playwright_path="/srv/ms-playwright",
                 )
-                ep = subprocess.run(
-                    [fs, "vm", "exec", vm, "--timeout-ms", str(timeout_ms), "--", "bash", "-c", script],
-                    env=env,
-                    stdout=subprocess.PIPE if req.capture_output else None,
-                    stderr=subprocess.PIPE if req.capture_output else None,
-                    text=req.capture_output,
-                    timeout=int(timeout_ms / 1000) + 45,
-                    check=False,
-                )
+                try:
+                    ep = subprocess.run(
+                        [fs, "vm", "exec", vm, "--timeout-ms", str(timeout_ms), "--", "bash", "-c", script],
+                        env=env,
+                        stdout=subprocess.PIPE if req.capture_output else None,
+                        stderr=subprocess.PIPE if req.capture_output else None,
+                        text=req.capture_output,
+                        timeout=int(timeout_ms / 1000) + 45,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as to_exc:
+                    dur = round(time.monotonic() - t0, 2)
+                    ledger.record_usage(
+                        "freestyle",
+                        {
+                            "vm": vm,
+                            "duration_sec": dur,
+                            "vcpu_hrs": round((dur / 3600.0) * 4, 5),
+                            "gib_hrs": round((dur / 3600.0) * 8, 5),
+                            "rc": 124,
+                        },
+                    )
+                    out_raw = to_exc.stdout if req.capture_output else ""
+                    err_raw = to_exc.stderr if req.capture_output else ""
+                    out_str = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, (bytes, bytearray)) else (out_raw or "")
+                    err_str = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, (bytes, bytearray)) else (err_raw or "")
+                    return RunResult(
+                        rc=124,
+                        lane_id=lane["id"],
+                        provider="freestyle",
+                        instance=vm,
+                        duration_sec=dur,
+                        stdout=out_str,
+                        stderr=err_str,
+                        reason="command timed out",
+                    )
 
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
@@ -266,15 +293,6 @@ class FreestyleProvider(ProviderDriver):
                     stdout=ep.stdout or "" if req.capture_output else "",
                     stderr=ep.stderr or "" if req.capture_output else "",
                 )
-        except subprocess.TimeoutExpired:
-            return RunResult(
-                rc=124,
-                lane_id=lane["id"],
-                provider="freestyle",
-                instance=vm,
-                duration_sec=round(time.monotonic() - t0, 2),
-                reason="command timed out",
-            )
         except Exception as exc:
             health.record(f"freestyle:{lane['id']}:{vm}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "freestyle", vm, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
