@@ -831,3 +831,369 @@ def test_sse_compact_frames_and_prompt_shutdown(monkeypatch):
         assert (time.monotonic() - t_shut) < 1.2
 
 
+def test_strict_numeric_validation_returns_400_json_no_500s(api_server: str):
+    from boxlane import server as bl_server
+
+    # Unit checks for helpers
+    assert bl_server._parse_int("42", None, min_val=1, max_val=100, field_name="x") == 42
+    assert bl_server._parse_int(None, 10, min_val=1, max_val=100, field_name="x") == 10
+    for bad_int in (None, True, False, "", "abc", "3.5", 3.5, float("nan"), float("inf"), 0, 101, [], {}):
+        with pytest.raises(ValueError, match="invalid x"):
+            bl_server._parse_int(bad_int, None, min_val=1, max_val=100, field_name="x")
+
+    assert bl_server._parse_positive_float("3600", 10.0, field_name="range") == 3600.0
+    assert bl_server._parse_positive_float(None, 10.0, field_name="range") == 10.0
+    for bad_float in (None, True, False, "", "abc", "nan", "inf", "-inf", "-5", "0", 0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="invalid range"):
+            bl_server._parse_positive_float(bad_float, None, field_name="range")
+
+    # Seed a modal lane so PATCH /api/lanes/:id exercises modal job_slots sync too
+    st_m, _ = _req(
+        api_server,
+        "/api/lanes",
+        method="POST",
+        body={"provider": "modal", "config": {"id": "modal-val", "label": "Modal Validation"}},
+    )
+    assert st_m == 201
+
+    bad_requests: list[tuple[str, str, dict[str, Any] | None]] = [
+        # GET /api/history
+        ("GET", "/api/history?range=nan", None),
+        ("GET", "/api/history?range=inf", None),
+        ("GET", "/api/history?range=-inf", None),
+        ("GET", "/api/history?range=-5", None),
+        ("GET", "/api/history?range=0", None),
+        ("GET", "/api/history?range=abc", None),
+        ("GET", "/api/history?limit=0", None),
+        ("GET", "/api/history?limit=-1", None),
+        ("GET", "/api/history?limit=1001", None),
+        ("GET", "/api/history?limit=abc", None),
+        # POST /api/run
+        ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": "abc"}),
+        ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": None}),
+        ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": True}),
+        ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": 0}),
+        ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": 99999}),
+        # POST /api/run/stream
+        ("POST", "/api/run/stream", {"cmd": "echo hi", "timeout_sec": "abc"}),
+        ("POST", "/api/run/stream", {"cmd": "echo hi", "timeout_sec": None}),
+        ("POST", "/api/run/stream", {"cmd": "echo hi", "timeout_sec": True}),
+        ("POST", "/api/run/stream", {"cmd": "echo hi", "timeout_sec": 0}),
+        # POST /api/lanes
+        ("POST", "/api/lanes", {"provider": "ssh", "position": "top", "config": {"id": "bad-pos"}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "position": -1, "config": {"id": "bad-pos2"}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "position": True, "config": {"id": "bad-pos3"}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "config": {"id": "bad-slots", "job_slots": ""}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "config": {"id": "bad-slots2", "job_slots": 0}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "config": {"id": "bad-to", "max_timeout_sec": "bad"}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "config": {"id": "bad-bs", "browser_slots": -1}}),
+        ("POST", "/api/lanes", {"provider": "ssh", "config": {"id": "bad-null", "max_timeout_sec": None}}),
+        # PATCH /api/lanes/:id
+        ("PATCH", "/api/lanes/local", {"job_slots": ""}),
+        ("PATCH", "/api/lanes/local", {"job_slots": None}),
+        ("PATCH", "/api/lanes/local", {"job_slots": True}),
+        ("PATCH", "/api/lanes/local", {"job_slots": 0}),
+        ("PATCH", "/api/lanes/local", {"max_timeout_sec": "bad"}),
+        ("PATCH", "/api/lanes/local", {"browser_slots": -1}),
+        ("PATCH", "/api/lanes/modal-val", {"job_slots": ""}),
+        # PATCH /api/settings
+        ("PATCH", "/api/settings", {"default_timeout_sec": None}),
+        ("PATCH", "/api/settings", {"default_timeout_sec": "bad"}),
+        ("PATCH", "/api/settings", {"default_timeout_sec": True}),
+        ("PATCH", "/api/settings", {"default_timeout_sec": 10}),
+        ("PATCH", "/api/settings", {"default_timeout_sec": 99999}),
+    ]
+
+    for method, path, body in bad_requests:
+        st, payload = _req(api_server, path, method=method, body=body)
+        assert st == 400, f"expected 400 for {method} {path} {body!r}, got {st}: {payload!r}"
+        assert payload.get("ok") is False and "error" in payload
+
+    # Demo mode must also enforce strict 400 JSON validation
+    with _running_server(demo=True) as (base_d, _srv):
+        for method, path, body in (
+            ("GET", "/api/history?range=nan", None),
+            ("GET", "/api/history?range=-5", None),
+            ("GET", "/api/history?limit=0", None),
+            ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": "abc"}),
+            ("POST", "/api/run", {"cmd": "echo hi", "timeout_sec": None}),
+            ("POST", "/api/run/stream", {"cmd": "echo hi", "timeout_sec": "abc"}),
+            ("POST", "/api/lanes", {"provider": "ssh", "position": "top", "config": {"id": "demo-bad-pos"}}),
+            ("PATCH", "/api/lanes/local", {"job_slots": ""}),
+            ("PATCH", "/api/settings", {"default_timeout_sec": None}),
+            ("PATCH", "/api/settings", {"default_timeout_sec": "bad"}),
+        ):
+            st, payload = _req(base_d, path, method=method, body=body)
+            assert st == 400, f"demo expected 400 for {method} {path} {body!r}, got {st}: {payload!r}"
+            assert payload.get("ok") is False and "error" in payload
+
+
+def test_stream_disconnect_kills_local_subprocess_and_conditional_sync_phase(api_server: str, tmp_path):
+    import http.client
+    import os
+    import time
+    import urllib.parse
+    from boxlane import server as bl_server
+
+    parsed = urllib.parse.urlparse(api_server)
+    assert parsed.hostname and parsed.port
+
+    pid_file = tmp_path / "stream_child.pid"
+    payload = json.dumps({
+        "run_id": "disconnect-cleanup-1",
+        "cmd": f"echo $$ > {pid_file}; echo started; sleep 30",
+        "lane": "local",
+        "no_sync": True,
+    }).encode("utf-8")
+
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+    conn.request(
+        "POST",
+        "/api/run/stream",
+        body=payload,
+        headers={
+            "Content-Type": "application/json",
+            "X-Boxlane-CSRF": "1",
+            "Content-Length": str(len(payload)),
+        },
+    )
+    resp = conn.getresponse()
+    assert resp.status == 200
+
+    # Read until child has printed "started"
+    saw_started = False
+    while True:
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        ev = json.loads(raw_line.decode("utf-8"))
+        if ev.get("type") == "chunk" and "started" in ev.get("text", ""):
+            saw_started = True
+            break
+    assert saw_started, "did not observe initial stdout chunk before disconnect"
+
+    # Confirm active job is visible in /api/fleet while running
+    st_f, fleet_before = _req(api_server, "/api/fleet")
+    assert st_f == 200
+    assert any(j.get("lane_id") == "local" for j in fleet_before["active_jobs"])
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    # Abruptly close client socket mid-run (close both resp.fp and conn so TCP FIN is actually sent)
+    t_close = time.monotonic()
+    resp.close()
+    conn.close()
+
+    # Child process and active flock slot must clear well within 3 seconds
+    cleared = False
+    deadline = t_close + 3.0
+    while time.monotonic() < deadline:
+        st_after, fleet_after = _req(api_server, "/api/fleet")
+        assert st_after == 200
+        if fleet_after["active_jobs"] == []:
+            cleared = True
+            break
+        time.sleep(0.05)
+    assert cleared, "local stream slot was not released within 3s after client disconnect"
+    assert (time.monotonic() - t_close) < 3.0
+
+    # Verify child process is actually dead (no orphan left running)
+    dead = False
+    for _ in range(40):
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            dead = True
+            break
+    assert dead, f"orphaned subprocess PID {child_pid} is still alive after client disconnect"
+    with bl_server._LIVE_RUNS_LOCK:
+        assert "disconnect-cleanup-1" not in bl_server._LIVE_RUNS
+
+    # Conditional phase: syncing must NOT fire when no lane is selected (or selected provider is local)
+    missing_events = _stream_req(
+        api_server,
+        {"cmd": "echo nope", "lane": "does-not-exist", "no_sync": False},
+    )
+    assert not any(ev.get("type") == "phase" and ev.get("phase") == "syncing" for ev in missing_events)
+    local_events = _stream_req(
+        api_server,
+        {"cmd": "echo ok-local", "lane": "local", "no_sync": False},
+    )
+    assert not any(ev.get("type") == "phase" and ev.get("phase") == "syncing" for ev in local_events)
+
+
+def test_auth_cookies_secure_flag_behind_https_proxy():
+    _seed_local_config()
+    token = "proxy-secure-cookie-token"
+
+    with _running_server(auth_token=token) as (base, _srv):
+        # Plain HTTP omits ; Secure
+        st_http, _, hdrs_http = _req_full(base, "/api/auth/login", method="POST", body={"token": token})
+        assert st_http == 200
+        assert "Secure" not in hdrs_http.get("Set-Cookie", "")
+
+        st_out_http, _, hdrs_out_http = _req_full(base, "/api/auth/logout", method="POST", body={})
+        assert st_out_http == 200
+        assert "Secure" not in hdrs_out_http.get("Set-Cookie", "")
+
+        # X-Forwarded-Proto: https appends ; Secure on login & logout
+        st_https, _, hdrs_https = _req_full(
+            base,
+            "/api/auth/login",
+            method="POST",
+            body={"token": token},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert st_https == 200
+        assert "; Secure" in hdrs_https.get("Set-Cookie", "")
+
+        # Multi-hop X-Forwarded-Proto header ("https, http") also triggers ; Secure
+        st_multi, _, hdrs_multi = _req_full(
+            base,
+            "/api/auth/login",
+            method="POST",
+            body={"token": token},
+            headers={"X-Forwarded-Proto": "https, http"},
+        )
+        assert st_multi == 200
+        assert "; Secure" in hdrs_multi.get("Set-Cookie", "")
+
+        st_out_https, _, hdrs_out_https = _req_full(
+            base,
+            "/api/auth/logout",
+            method="POST",
+            body={},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert st_out_https == 200
+        assert "; Secure" in hdrs_out_https.get("Set-Cookie", "")
+
+
+def test_reset_health_404_and_stale_prefix_reset(api_server: str):
+    from boxlane import health
+
+    # Unknown lane_id must return 404
+    st_404, err_404 = _req(api_server, "/api/action", method="POST", body={"action": "reset_health", "lane_id": "no-such-lane"})
+    assert st_404 == 404 and err_404["ok"] is False
+
+    # Add two SSH lanes and trip exact, current-instance, and stale/renamed-instance keys
+    for lid, host in (("ssh-reset", "10.0.0.10"), ("ssh-other", "10.0.0.20")):
+        st_add, _ = _req(api_server, "/api/lanes", method="POST", body={"provider": "ssh", "config": {"id": lid, "host": host}})
+        assert st_add == 201
+
+    health.record("ssh:ssh-reset", False, "lane breaker")
+    health.record("ssh:ssh-reset:10.0.0.10", False, "current host down")
+    health.record("ssh:ssh-reset:old-renamed-host", False, "stale host down")
+    health.record("ssh:ssh-other:10.0.0.20", False, "unrelated lane down")
+
+    st_ok, res = _req(api_server, "/api/action", method="POST", body={"action": "reset_health", "lane_id": "ssh-reset"})
+    assert st_ok == 200 and res["ok"] is True
+
+    state = health.read_all()
+    assert "ssh:ssh-reset" not in state
+    assert "ssh:ssh-reset:10.0.0.10" not in state
+    assert "ssh:ssh-reset:old-renamed-host" not in state
+    assert state.get("ssh:ssh-other:10.0.0.20", {}).get("tripped") is True
+
+    # Demo mode also returns 404 for unknown lane_id on reset_health
+    with _running_server(demo=True) as (base_d, _srv):
+        st_d404, _ = _req(base_d, "/api/action", method="POST", body={"action": "reset_health", "lane_id": "ghost-lane"})
+        assert st_d404 == 404
+        st_dok, _ = _req(base_d, "/api/action", method="POST", body={"action": "reset_health", "lane_id": "instabox-1"})
+        assert st_dok == 200
+
+
+def test_hooks_preview_reports_hooks_paused_in_live_and_demo():
+    _seed_local_config()
+
+    # Live mode reflects auto_offload_hooks setting
+    with _running_server() as (base, _srv):
+        st1, p1 = _req(base, "/api/hooks/preview?cmd=pytest+-q")
+        assert st1 == 200 and p1["mode"] == "offload" and p1["hooks_paused"] is False
+
+        st_set, _ = _req(base, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
+        assert st_set == 200
+
+        st2, p2 = _req(base, "/api/hooks/preview?cmd=pytest+-q")
+        assert st2 == 200 and p2["mode"] == "offload" and p2["hooks_paused"] is True
+
+    # Host config now has auto_offload_hooks=False, but --demo must stay isolated (starts enabled)
+    with _running_server(demo=True) as (base_d, _srv):
+        st_d1, pd1 = _req(base_d, "/api/hooks/preview?cmd=pytest+-q")
+        assert st_d1 == 200 and pd1["mode"] == "offload" and pd1["hooks_paused"] is False
+
+        st_dset, _ = _req(base_d, "/api/settings", method="PATCH", body={"auto_offload_hooks": False})
+        assert st_dset == 200
+
+        st_d2, pd2 = _req(base_d, "/api/hooks/preview?cmd=pytest+-q")
+        assert st_d2 == 200 and pd2["mode"] == "offload" and pd2["hooks_paused"] is True
+
+
+def test_demo_pinned_lane_rc125_and_provider_none_excluded_from_cloud_kpis():
+    with _running_server(demo=True) as (base_d, _srv):
+        st_f0, fleet0 = _req(base_d, "/api/fleet")
+        assert st_f0 == 200
+        stats0 = fleet0["recent_stats"]
+        st_h0, hist0 = _req(base_d, "/api/history?range=86400")
+        assert st_h0 == 200
+
+        # 1. Missing pinned lane -> simulate includes reason, /api/run returns rc=125 ok=False
+        st_s1, sim1 = _req(base_d, "/api/route/simulate?lane=no-such-lane")
+        assert st_s1 == 200 and sim1["selected_lane"] is None
+        assert "no-such-lane" in sim1["reason"]
+
+        st_r1, run1 = _req(base_d, "/api/run", method="POST", body={"cmd": "pytest -q", "lane": "no-such-lane"})
+        assert st_r1 == 200
+        assert run1["ok"] is False and run1["rc"] == 125
+        assert run1["lane_id"] == "none" and run1["provider"] == "none" and run1["instance"] == "none"
+        assert run1["stdout"] == "" and "no-such-lane" in run1["reason"]
+
+        # 2. Disabled pinned lane -> rc=125 ok=False
+        st_dis, _ = _req(base_d, "/api/lanes/hetzner-ssh", method="PATCH", body={"enabled": False})
+        assert st_dis == 200
+
+        st_s2, sim2 = _req(base_d, "/api/route/simulate?lane=hetzner-ssh")
+        assert st_s2 == 200 and sim2["selected_lane"] is None
+        assert sim2["reason"] == "hetzner-ssh: disabled"
+
+        st_r2, run2 = _req(base_d, "/api/run", method="POST", body={"cmd": "pytest -q", "lane": "hetzner-ssh"})
+        assert st_r2 == 200
+        assert run2["ok"] is False and run2["rc"] == 125
+        assert run2["provider"] == "none" and run2["reason"] == "hetzner-ssh: disabled"
+
+        # 3. Incompatible pinned lane (Modal does not support Docker) -> rc=125 ok=False
+        st_r3, run3 = _req(base_d, "/api/run", method="POST", body={"cmd": "docker compose up", "lane": "modal-burst", "docker": True})
+        assert st_r3 == 200
+        assert run3["ok"] is False and run3["rc"] == 125
+        assert run3["provider"] == "none" and "Docker" in run3["reason"]
+
+        # Verify provider="none" rc=125 events do NOT inflate cloud_runs, local_runs, cpu_saved, or offload_pct
+        st_f1, fleet1 = _req(base_d, "/api/fleet")
+        assert st_f1 == 200
+        stats1 = fleet1["recent_stats"]
+        assert stats1["cloud_runs"] == stats0["cloud_runs"]
+        assert stats1["local_runs"] == stats0["local_runs"]
+        assert stats1["unrouted_runs"] == stats0["unrouted_runs"] + 3
+        assert stats1["cpu_saved_sec"] == stats0["cpu_saved_sec"]
+        assert stats1["offload_pct"] < stats0["offload_pct"]
+
+        st_h1, hist1 = _req(base_d, "/api/history?range=86400")
+        assert st_h1 == 200
+        assert hist1["cloud_runs"] == hist0["cloud_runs"]
+        assert hist1["local_runs"] == hist0["local_runs"]
+        assert hist1["unrouted_runs"] == hist0["unrouted_runs"] + 3
+        assert hist1["local_cpu_saved_sec"] == hist0["local_cpu_saved_sec"]
+        assert hist1["offload_pct"] < hist0["offload_pct"]
+
+        # Filtered history strictly on provider=none yields 0 cloud_runs, 0 offload_pct, 0 cpu_saved
+        st_hn, hist_none = _req(base_d, "/api/history?range=86400&provider=none")
+        assert st_hn == 200
+        assert hist_none["total"] == 3
+        assert hist_none["cloud_runs"] == 0
+        assert hist_none["local_runs"] == 0
+        assert hist_none["unrouted_runs"] == 3
+        assert hist_none["offload_pct"] == 0.0
+        assert hist_none["local_cpu_saved_sec"] == 0.0
+
+
+

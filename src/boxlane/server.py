@@ -6,11 +6,14 @@ import hmac
 import importlib.util
 import inspect
 import json
+import math
 import mimetypes
 import os
 import pathlib
 import re
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -150,6 +153,74 @@ def _terminate_process_group(proc: subprocess.Popen[Any], grace_sec: float = _KI
 def is_loopback_host(host: str) -> bool:
     h = (host or "").strip().lower()
     return h in ("127.0.0.1", "localhost", "::1", "[::1]")
+
+
+def _parse_int(
+    val: Any,
+    default: int | None = None,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    field_name: str = "value",
+) -> int:
+    """Strictly parse an integer field, rejecting booleans, non-finite/fractional floats, and invalid strings."""
+    if val is None:
+        if default is not None:
+            return default
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, bool):
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, int):
+        num = val
+    elif isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"invalid {field_name}")
+        num = int(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"invalid {field_name}")
+        try:
+            num = int(s)
+        except ValueError:
+            raise ValueError(f"invalid {field_name}") from None
+    else:
+        raise ValueError(f"invalid {field_name}")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"invalid {field_name}: must be >= {min_val}")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"invalid {field_name}: must be <= {max_val}")
+    return num
+
+
+def _parse_positive_float(
+    val: Any,
+    default: float | None = None,
+    *,
+    field_name: str = "value",
+) -> float:
+    """Strictly parse a positive finite float, rejecting booleans, NaN/Inf, <= 0, and invalid strings."""
+    if val is None:
+        if default is not None:
+            return default
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, bool):
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"invalid {field_name}")
+        try:
+            num = float(s)
+        except ValueError:
+            raise ValueError(f"invalid {field_name}") from None
+    else:
+        raise ValueError(f"invalid {field_name}")
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"invalid {field_name}")
+    return num
 
 
 def _discover_ssh_config() -> dict[str, Any]:
@@ -358,6 +429,28 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _is_client_disconnected(self) -> bool:
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return False
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return True
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            if not readable:
+                return False
+            data = sock.recv(1, socket.MSG_PEEK)
+            return data == b""
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            return True
+        except TypeError:
+            return False
+
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -380,7 +473,22 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _drain_small_body(self) -> None:
+        if getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return
+        if 0 < length <= 65536:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
     def _send_error_json(self, status: int, message: str) -> None:
+        self._drain_small_body()
         self._send_json({"ok": False, "error": redact(message, max_len=300)}, status=status)
 
     def _read_json_body(self) -> dict[str, Any] | None:
@@ -390,9 +498,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid Content-Length")
             return None
         if length > MAX_BODY_BYTES:
+            self._body_consumed = True
             self._send_error_json(413, "request body too large")
             return None
         raw = self.rfile.read(length) if length > 0 else b"{}"
+        self._body_consumed = True
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -482,7 +592,20 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         run_id = str(body.get("run_id") or uuid.uuid4().hex[:12])
         is_browser = bool(body.get("browser", False))
         uses_docker = bool(body.get("docker", False))
-        timeout_sec = max(_MIN_STREAM_TIMEOUT_SEC, min(1800, int(body.get("timeout_sec", 120))))
+        try:
+            if "timeout_sec" in body:
+                timeout_sec = _parse_int(
+                    body["timeout_sec"],
+                    None,
+                    min_val=_MIN_STREAM_TIMEOUT_SEC,
+                    max_val=1800,
+                    field_name="timeout_sec",
+                )
+            else:
+                timeout_sec = max(_MIN_STREAM_TIMEOUT_SEC, 120)
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+            return
         pin_lane = (str(body.get("lane") or "").strip()) or None
         allow_local_fallback = bool(body.get("allow_local_fallback", True))
         no_sync = bool(body.get("no_sync", False))
@@ -501,6 +624,25 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         emit_lock = threading.Lock()
+        cancel_event = threading.Event()
+        disconnect_triggered = threading.Event()
+
+        def _trigger_disconnect_cancel() -> None:
+            cancel_event.set()
+            if disconnect_triggered.is_set():
+                return
+            disconnect_triggered.set()
+            cancel_cb = None
+            with _LIVE_RUNS_LOCK:
+                entry = _LIVE_RUNS.get(run_id)
+                if entry is not None:
+                    entry["cancelled"] = True
+                    cancel_cb = entry.get("cancel")
+            if callable(cancel_cb):
+                try:
+                    cancel_cb()
+                except Exception:
+                    pass
 
         def emit(obj: dict[str, Any]) -> None:
             try:
@@ -509,9 +651,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+                _trigger_disconnect_cancel()
 
-        cancel_event = threading.Event()
         with _LIVE_RUNS_LOCK:
             _LIVE_RUNS[run_id] = {
                 "kind": "demo" if self._demo else "pending",
@@ -533,15 +674,16 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     return
                 res = self._demo.run_simulated(cmd, pin_lane=pin_lane, is_browser=is_browser, uses_docker=uses_docker, timeout_sec=timeout_sec)
                 emit({"type": "meta", "lane_id": res["lane_id"], "provider": res["provider"], "instance": res["instance"], "skipped": res["skipped"]})
-                emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace delta (skipped)" if no_sync else "Syncing workspace delta..."})
-                if cancel_event.wait(0.15):
-                    emit({"type": "phase", "phase": "done", "label": "Cancelled"})
-                    emit({
-                        "type": "done", "ok": False, "rc": 130, "lane_id": res["lane_id"],
-                        "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
-                        "skipped": res["skipped"], "reason": "cancelled by user",
-                    })
-                    return
+                if res["provider"] not in ("none", "local"):
+                    emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace delta (skipped)" if no_sync else "Syncing workspace delta..."})
+                    if cancel_event.wait(0.15):
+                        emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                        emit({
+                            "type": "done", "ok": False, "rc": 130, "lane_id": res["lane_id"],
+                            "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
+                            "skipped": res["skipped"], "reason": "cancelled by user",
+                        })
+                        return
                 emit({"type": "phase", "phase": "executing", "label": f"Executing on {res['lane_id']}..."})
                 for ln in res["stdout"].splitlines(keepends=True):
                     if cancel_event.is_set():
@@ -554,7 +696,17 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         return
                     emit({"type": "chunk", "stream": "stdout", "text": ln})
                     cancel_event.wait(0.06)
-                emit({"type": "phase", "phase": "done", "label": "Completed"})
+                for ln in (res.get("stderr") or "").splitlines(keepends=True):
+                    if cancel_event.is_set():
+                        emit({"type": "phase", "phase": "done", "label": "Cancelled"})
+                        emit({
+                            "type": "done", "ok": False, "rc": 130, "lane_id": res["lane_id"],
+                            "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
+                            "skipped": res["skipped"], "reason": "cancelled by user",
+                        })
+                        return
+                    emit({"type": "chunk", "stream": "stderr", "text": ln})
+                emit({"type": "phase", "phase": "done", "label": "Completed" if res["ok"] else "Failed"})
                 emit({
                     "type": "done", "ok": res["ok"], "rc": res["rc"], "lane_id": res["lane_id"],
                     "provider": res["provider"], "instance": res["instance"], "duration_sec": res["duration_sec"],
@@ -668,8 +820,13 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                                 start_new_session=True,
                             )
 
+                            local_cancel_once = threading.Event()
+
                             def _cancel_local() -> None:
                                 cancel_event.set()
+                                if local_cancel_once.is_set():
+                                    return
+                                local_cancel_once.set()
                                 if proc.poll() is None:
                                     try:
                                         os.killpg(proc.pid, signal.SIGTERM)
@@ -712,13 +869,29 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                             t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
                             t_out.start()
                             t_err.start()
+                            deadline = time.monotonic() + timeout_sec
+                            timed_out = False
+                            rc = 130
                             try:
-                                rc = int(proc.wait(timeout=timeout_sec))
-                            except subprocess.TimeoutExpired:
-                                _terminate_process_group(proc, grace_sec=_KILL_GRACE_SEC)
-                                rc = 124
-                                emit({"type": "chunk", "stream": "stderr", "text": f"\n[boxlane] command timed out after {timeout_sec}s\n"})
+                                while True:
+                                    rem = deadline - time.monotonic()
+                                    if rem <= 0:
+                                        timed_out = True
+                                        break
+                                    if self._is_client_disconnected():
+                                        _trigger_disconnect_cancel()
+                                    try:
+                                        rc = int(proc.wait(timeout=min(0.2, rem)))
+                                        break
+                                    except subprocess.TimeoutExpired:
+                                        continue
+                                if timed_out:
+                                    _terminate_process_group(proc, grace_sec=_KILL_GRACE_SEC)
+                                    rc = 124
+                                    emit({"type": "chunk", "stream": "stderr", "text": f"\n[boxlane] command timed out after {timeout_sec}s\n"})
                             finally:
+                                if proc.poll() is None:
+                                    _terminate_process_group(proc, grace_sec=_KILL_GRACE_SEC)
                                 t_out.join(timeout=2.0)
                                 t_err.join(timeout=2.0)
 
@@ -756,7 +929,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         return
 
             # Remote lanes (or failover when local slot is busy): dispatch through router with cancel support
-            if not no_sync:
+            if not no_sync and sim["selected_lane"] and sim["provider"] != "local":
                 emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace files..."})
             emit({"type": "phase", "phase": "executing", "label": f"Executing on {sim['selected_lane'] or 'fleet'}..."})
             req = RunRequest(
@@ -834,7 +1007,10 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 return
 
             worker.start()
-            wake_event.wait()
+            while not wake_event.wait(timeout=0.2):
+                if self._is_client_disconnected():
+                    _trigger_disconnect_cancel()
+                    break
             if cancel_event.is_set() and not done_event.is_set():
                 done_event.wait(timeout=0.25)
 
@@ -981,10 +1157,10 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/history":
             try:
-                range_sec = float(qs.get("range", ["21600"])[0])
-                limit = int(qs.get("limit", ["120"])[0])
-            except ValueError:
-                self._send_error_json(400, "invalid range or limit")
+                range_sec = _parse_positive_float(qs.get("range", [None])[0], 21600.0, field_name="range")
+                limit = _parse_int(qs.get("limit", [None])[0], 120, min_val=1, max_val=1000, field_name="limit")
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
                 return
             provider = (qs.get("provider", [""])[0] or "").strip() or None
             lane_id = (qs.get("lane", [""])[0] or "").strip() or None
@@ -1032,6 +1208,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/hooks/preview":
             cmd = (qs.get("cmd", [""])[0] or "").strip()
+            live_cfg: dict[str, Any] | None = None
             if self._demo:
                 demo_settings = self._demo.get_settings()
                 explained = gate.explain_rewrite(
@@ -1041,15 +1218,20 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         list(demo_settings.get("custom_local_patterns") or []),
                     ),
                     boxlane_cmd="boxlane",
+                    hooks_enabled=bool(demo_settings.get("auto_offload_hooks", True)),
                 )
             else:
-                explained = gate.explain_rewrite(cmd)
+                live_cfg = config.load_config()
+                explained = gate.explain_rewrite(
+                    cmd,
+                    hooks_enabled=bool((live_cfg.get("settings") or {}).get("auto_offload_hooks", True)),
+                )
             if explained["mode"] == "offload":
                 if self._demo:
                     pred = self._demo.simulate(is_browser=explained["is_browser"], uses_docker=explained["uses_docker"], timeout_sec=300)
                 else:
                     pred = router.simulate_route(
-                        config.load_config()["lanes"],
+                        (live_cfg or config.load_config())["lanes"],
                         is_browser=explained["is_browser"],
                         uses_docker=explained["uses_docker"],
                         timeout_sec=300,
@@ -1083,14 +1265,16 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 return
             candidate = str(body.get("token") or "").strip()
             if hmac.compare_digest(candidate, tok):
-                cookie = f"{AUTH_COOKIE_NAME}={tok}; HttpOnly; SameSite=Strict; Path=/"
+                secure_attr = "; Secure" if self._is_https_request() else ""
+                cookie = f"{AUTH_COOKIE_NAME}={tok}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
                 self._send_json({"ok": True, "authenticated": True}, extra_headers={"Set-Cookie": cookie})
                 return
             self._send_error_json(401, "invalid access token")
             return
 
         if path == "/api/auth/logout":
-            cookie = f"{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            secure_attr = "; Secure" if self._is_https_request() else ""
+            cookie = f"{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
             self._send_json({"ok": True, "authenticated": False}, extra_headers={"Set-Cookie": cookie})
             return
 
@@ -1165,11 +1349,25 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 return
             lane = dict(drv.meta.default_lane)
             lane_cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+            try:
+                position: int | None = None
+                if "position" in body and body["position"] is not None:
+                    position = _parse_int(body["position"], None, min_val=0, max_val=1000, field_name="position")
+                numeric_lane_fields: dict[str, int] = {}
+                for field, lo, hi in (("max_timeout_sec", 5, 86400), ("job_slots", 1, 64), ("browser_slots", 0, 64)):
+                    if field in lane_cfg:
+                        numeric_lane_fields[field] = _parse_int(
+                            lane_cfg[field], None, min_val=lo, max_val=hi, field_name=field
+                        )
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
+                return
             for k, v in lane_cfg.items():
                 if k in ("credentials", "auth", "position", "config", "create_only"):
                     continue
                 if v is not None:
                     lane[k] = v
+            lane.update(numeric_lane_fields)
             lane["provider"] = provider
             for list_field in ("vms", "sandboxes"):
                 if isinstance(lane.get(list_field), str):
@@ -1180,7 +1378,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 lane["id"] = lid
                 st_code, payload = self._demo.upsert_lane(
                     lane,
-                    position=body.get("position"),
+                    position=position,
                     create_only=bool(body.get("create_only")),
                 )
                 self._invalidate_fleet_cache()
@@ -1200,7 +1398,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     val = clean_creds[non_sec]
                     lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
 
-            saved = config.upsert_lane(lane, position=body.get("position"))
+            saved = config.upsert_lane(lane, position=position)
             if clean_creds:
                 save_credentials(f"{provider}-{saved['id']}", clean_creds)
 
@@ -1284,13 +1482,23 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if not cmd:
                 self._send_error_json(400, "cmd is required")
                 return
+            try:
+                if "timeout_sec" in body:
+                    run_timeout_sec = _parse_int(
+                        body["timeout_sec"], None, min_val=5, max_val=1800, field_name="timeout_sec"
+                    )
+                else:
+                    run_timeout_sec = 60 if self._demo else 120
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
+                return
             if self._demo:
                 res = self._demo.run_simulated(
                     cmd,
                     pin_lane=(str(body.get("lane") or "").strip()) or None,
                     is_browser=bool(body.get("browser", False)),
                     uses_docker=bool(body.get("docker", False)),
-                    timeout_sec=max(5, min(1800, int(body.get("timeout_sec", 60)))),
+                    timeout_sec=run_timeout_sec,
                 )
                 self._invalidate_fleet_cache()
                 self._send_json(res)
@@ -1307,7 +1515,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 workdir=workdir,
                 is_browser=bool(body.get("browser", False)),
                 uses_docker=bool(body.get("docker", False)),
-                timeout_sec=max(5, min(1800, int(body.get("timeout_sec", 120)))),
+                timeout_sec=run_timeout_sec,
                 install_mode=str(body.get("install_mode") or ("never" if body.get("no_sync") else "auto")),
                 extra_env=extra_env,
                 pull_specs=pull_specs,
@@ -1390,17 +1598,26 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
             if action == "reset_health":
                 if self._demo:
+                    if lane_id and not self._demo.has_lane(lane_id):
+                        self._send_error_json(404, f"lane `{lane_id}` not found")
+                        return
                     self._invalidate_fleet_cache()
-                    self._send_json({"ok": True, "message": "Cleared demo circuit breakers"})
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Cleared demo circuit breaker for `{lane_id}`" if lane_id else "Cleared demo circuit breakers",
+                    })
                     return
                 if lane_id:
                     lane = config.get_lane(lane_id)
-                    if lane:
-                        health.reset(f"{lane['provider']}:{lane_id}")
-                        drv = get_driver(lane["provider"])
-                        if drv:
-                            for inst in drv.instances(lane):
-                                health.reset(f"{lane['provider']}:{lane_id}:{inst}")
+                    if not lane:
+                        self._send_error_json(404, f"lane `{lane_id}` not found")
+                        return
+                    health.reset(f"{lane['provider']}:{lane_id}")
+                    health.reset_prefix(f"{lane['provider']}:{lane_id}:")
+                    drv = get_driver(lane["provider"])
+                    if drv:
+                        for inst in drv.instances(lane):
+                            health.reset(f"{lane['provider']}:{lane_id}:{inst}")
                     msg = f"Cleared circuit breaker for `{lane_id}`"
                 else:
                     health.reset(None)
@@ -1469,12 +1686,25 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/settings":
+            settings_patch = dict(body)
+            if "default_timeout_sec" in settings_patch:
+                try:
+                    settings_patch["default_timeout_sec"] = _parse_int(
+                        settings_patch["default_timeout_sec"],
+                        None,
+                        min_val=30,
+                        max_val=7200,
+                        field_name="default_timeout_sec",
+                    )
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
             if self._demo:
-                updated_demo = self._demo.update_settings(body)
+                updated_demo = self._demo.update_settings(settings_patch)
                 self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "settings": updated_demo})
                 return
-            updated_settings = config.update_settings(body)
+            updated_settings = config.update_settings(settings_patch)
             self._invalidate_fleet_cache()
             self._send_json({"ok": True, "settings": updated_settings})
             return
@@ -1484,8 +1714,18 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
         lane_id = urllib.parse.unquote(parsed.path[len("/api/lanes/") :]).strip("/")
 
+        validated_numeric: dict[str, int] = {}
+        try:
+            for field, lo, hi in (("max_timeout_sec", 5, 86400), ("job_slots", 1, 64), ("browser_slots", 0, 64)):
+                if field in body:
+                    validated_numeric[field] = _parse_int(body[field], None, min_val=lo, max_val=hi, field_name=field)
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+            return
+
         if self._demo:
-            updated_lane = self._demo.update_lane(lane_id, body)
+            demo_patch = {**body, **validated_numeric}
+            updated_lane = self._demo.update_lane(lane_id, demo_patch)
             if not updated_lane:
                 self._send_error_json(404, f"lane `{lane_id}` not found")
                 return
@@ -1499,6 +1739,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
 
         patch = {k: v for k, v in body.items() if k not in ("credentials", "id")}
+        patch.update(validated_numeric)
         for list_field in ("vms", "sandboxes"):
             if isinstance(patch.get(list_field), str):
                 patch[list_field] = [x.strip() for x in patch[list_field].split(",") if x.strip()]
@@ -1512,8 +1753,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
         # Keep Modal's max_slots_per_profile synced with job_slots
         if existing.get("provider") == "modal" and "job_slots" in patch:
-            patch["max_slots_per_profile"] = int(patch["job_slots"])
-            patch["browser_slots"] = int(patch["job_slots"])
+            patch["max_slots_per_profile"] = patch["job_slots"]
+            patch["browser_slots"] = patch["job_slots"]
 
         updated = config.update_lane(lane_id, patch)
         if clean_creds:

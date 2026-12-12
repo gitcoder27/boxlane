@@ -205,20 +205,33 @@ class DemoSandbox:
         pin_lane: str | None = None,
     ) -> dict[str, Any]:
         skipped: list[dict[str, Any]] = []
-        for idx, l in enumerate(self.lanes, start=1):
+        last_reason = "no eligible lane available"
+        pin_missing = bool(pin_lane) and not any(l.get("id") == pin_lane for l in self.lanes)
+        if pin_missing:
+            last_reason = f"lane '{pin_lane}' not found"
+
+        for idx, l in enumerate([] if pin_missing else self.lanes, start=1):
             if pin_lane and l["id"] != pin_lane:
                 continue
             if not l.get("enabled", True):
-                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": "disabled"})
+                reason = "disabled"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
                 continue
             if is_browser and not l.get("supports_browser", True):
-                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": "no browser support"})
+                reason = "no browser support"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
                 continue
             if uses_docker and not l.get("supports_docker", False):
-                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": "no Docker support"})
+                reason = "no Docker support"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
                 continue
             if timeout_sec > int(l.get("max_timeout_sec", 600)):
-                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": f"timeout {timeout_sec}s > {l['max_timeout_sec']}s"})
+                reason = f"timeout {timeout_sec}s > {l['max_timeout_sec']}s"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
                 continue
             insts = l.get("_instances") or [l.get("box") or l["id"]]
             return {
@@ -228,8 +241,21 @@ class DemoSandbox:
                 "instance": insts[0],
                 "skipped": skipped,
                 "pinned": bool(pin_lane),
+                "reason": "",
             }
-        return {"selected_lane": None, "selected_stage": None, "provider": None, "instance": None, "skipped": skipped, "pinned": bool(pin_lane)}
+        return {
+            "selected_lane": None,
+            "selected_stage": None,
+            "provider": None,
+            "instance": None,
+            "skipped": skipped,
+            "pinned": bool(pin_lane),
+            "reason": last_reason,
+        }
+
+    def has_lane(self, lane_id: str) -> bool:
+        with self._lock:
+            return any(l.get("id") == lane_id for l in self.lanes)
 
     def simulate(self, *, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 300, pin_lane: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -613,8 +639,19 @@ class DemoSandbox:
                     "pinned": bool(e.get("pinned", False)),
                     "source": e.get("source") or "",
                 })
-            cloud_runs = sum(1 for e in self.events if e["provider"] != "local")
-            cpu_saved = sum(float(e["duration_sec"]) for e in self.events if e["provider"] != "local")
+            cloud_runs = 0
+            local_runs = 0
+            unrouted_runs = 0
+            cpu_saved = 0.0
+            for e in self.events:
+                prov_norm = str(e.get("provider") or "").strip().lower()
+                if prov_norm == "local":
+                    local_runs += 1
+                elif prov_norm not in ("", "local", "none", "unknown"):
+                    cloud_runs += 1
+                    cpu_saved += float(e["duration_sec"])
+                else:
+                    unrouted_runs += 1
             window_runs = len(self.events)
             ok_runs = sum(1 for e in self.events if e["ok"])
             settings_snap = copy.deepcopy(self.settings)
@@ -653,7 +690,8 @@ class DemoSandbox:
             "recent_stats": {
                 "window_runs": window_runs,
                 "cloud_runs": cloud_runs,
-                "local_runs": window_runs - cloud_runs,
+                "local_runs": local_runs,
+                "unrouted_runs": unrouted_runs,
                 "offload_pct": round(100.0 * cloud_runs / window_runs, 1) if window_runs else None,
                 "cpu_saved_sec": round(cpu_saved, 1),
                 "ok_runs": ok_runs,
@@ -703,9 +741,19 @@ class DemoSandbox:
         total = len(evs)
         ok_cnt = sum(1 for e in evs if e["ok"])
         spill = sum(1 for e in evs if e.get("skipped"))
-        cloud_runs = sum(1 for e in evs if e["provider"] != "local")
-        local_runs = total - cloud_runs
-        cloud_dur = sum(float(e["duration_sec"]) for e in evs if e["provider"] != "local")
+        cloud_runs = 0
+        local_runs = 0
+        unrouted_runs = 0
+        cloud_dur = 0.0
+        for e in evs:
+            prov_norm = str(e.get("provider") or "").strip().lower()
+            if prov_norm == "local":
+                local_runs += 1
+            elif prov_norm not in ("", "local", "none", "unknown"):
+                cloud_runs += 1
+                cloud_dur += float(e["duration_sec"])
+            else:
+                unrouted_runs += 1
         tot_dur = sum(float(e["duration_sec"]) for e in evs)
         by_wl: dict[str, int] = {}
         by_lane: dict[str, dict[str, Any]] = {}
@@ -734,6 +782,7 @@ class DemoSandbox:
             "spillovers": spill,
             "cloud_runs": cloud_runs,
             "local_runs": local_runs,
+            "unrouted_runs": unrouted_runs,
             "offload_pct": round(100.0 * cloud_runs / total, 1) if total else 0.0,
             "local_cpu_saved_sec": round(cloud_dur, 1),
             "total_duration_sec": round(tot_dur, 1),
@@ -750,9 +799,32 @@ class DemoSandbox:
         now = time.time()
         with self._lock:
             sim = self._simulate_unlocked(is_browser=det_b, uses_docker=det_d, timeout_sec=timeout_sec, pin_lane=pin_lane)
-            lid = sim["selected_lane"] or "local"
-            prov = sim["provider"] or "local"
-            inst = sim["instance"] or "host"
+            if sim["selected_lane"] is None:
+                reason = sim.get("reason") or "no eligible lane"
+                self.events.insert(0, {
+                    "v": 1, "ts": round(now, 2), "started": round(now - 0.05, 2), "ended": round(now, 2),
+                    "duration_sec": 0.05, "wait_sec": 0.0, "lane_id": "none", "provider": "none", "instance": "none",
+                    "slot": 0, "stage_idx": None, "workload": wl, "rc": 125, "ok": False,
+                    "cwd": "/workspace/demo-repo", "project": "demo-repo", "cmd": cmd[:280],
+                    "skipped": copy.deepcopy(sim["skipped"]), "pinned": bool(pin_lane), "source": "demo-playground",
+                })
+                if len(self.events) > self.MAX_EVENTS:
+                    del self.events[self.MAX_EVENTS :]
+                return {
+                    "ok": False,
+                    "rc": 125,
+                    "lane_id": "none",
+                    "provider": "none",
+                    "instance": "none",
+                    "duration_sec": 0.05,
+                    "stdout": "",
+                    "stderr": f"[boxlane] {reason}\n",
+                    "reason": reason,
+                    "skipped": copy.deepcopy(sim["skipped"]),
+                }
+            lid = sim["selected_lane"]
+            prov = sim["provider"]
+            inst = sim["instance"]
             self.events.insert(0, {
                 "v": 1, "ts": round(now, 2), "started": round(now - 0.42, 2), "ended": round(now, 2),
                 "duration_sec": 0.42, "wait_sec": 0.04, "lane_id": lid, "provider": prov, "instance": inst,
