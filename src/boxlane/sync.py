@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zlib
 
 EXCLUDED_DIRS = frozenset({
     ".git",
@@ -84,13 +85,17 @@ def collect_workspace_files(workdir: pathlib.Path, extra_includes: list[str] | N
                         continue
                     rel = raw.decode("utf-8", errors="surrogateescape")
                     parts = pathlib.Path(rel).parts
-                    if any(p in EXCLUDED_DIRS for p in parts):
+                    if any(p in EXCLUDED_DIRS for p in parts) or ".." in parts:
                         continue
                     full = workdir / rel
-                    if full.is_file() or full.is_symlink():
-                        if rel not in seen:
-                            seen.add(rel)
-                            rels.append(rel)
+                    if full.is_symlink():
+                        if not _is_within(full, workdir_res):
+                            continue
+                    elif not full.is_file() or not _is_within(full, workdir_res):
+                        continue
+                    if rel not in seen:
+                        seen.add(rel)
+                        rels.append(rel)
         except Exception:
             used_git = False
 
@@ -252,9 +257,20 @@ def build_remote_exec_script(
         force_flag = "1" if install_mode == "always" else "0"
         lines.append(
             f"""
+_bl_sha256() {{
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum ${{1+"$@"}} | awk '{{print $1}}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 ${{1+"$@"}} | awk '{{print $1}}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 ${{1+"$@"}} 2>/dev/null | awk '{{print $NF}}' || true
+  else
+    true
+  fi
+}}
 _bl_force={force_flag}
 if [ -f package.json ]; then
-  _bl_lock_hash=$(cat package.json pnpm-lock.yaml package-lock.json yarn.lock bun.lock bun.lockb 2>/dev/null | sha256sum | awk '{{print $1}}')
+  _bl_lock_hash=$(cat package.json pnpm-lock.yaml package-lock.json yarn.lock bun.lock bun.lockb 2>/dev/null | _bl_sha256)
   if [ "$_bl_force" = "1" ] || [ ! -d node_modules ] || [ "$(cat .boxlane-node-hash 2>/dev/null || true)" != "$_bl_lock_hash" ]; then
     if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
       pnpm install --frozen-lockfile || pnpm install
@@ -270,7 +286,7 @@ if [ -f package.json ]; then
   fi
 fi
 if [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-  _bl_py_hash=$(cat pyproject.toml uv.lock requirements.txt 2>/dev/null | sha256sum | awk '{{print $1}}')
+  _bl_py_hash=$(cat pyproject.toml uv.lock requirements.txt 2>/dev/null | _bl_sha256)
   if [ "$_bl_force" = "1" ] || [ ! -d .venv ] || [ "$(cat .boxlane-py-hash 2>/dev/null || true)" != "$_bl_py_hash" ]; then
     if command -v uv >/dev/null 2>&1; then
       if [ -f uv.lock ]; then
@@ -339,41 +355,65 @@ def unpack_pull_tar(tar_bytes: bytes, dest_root: pathlib.Path, specs: list[tuple
     extracted = 0
     if not tar_bytes:
         return 0
+    dest_root_res = dest_root.resolve()
     with tempfile.TemporaryDirectory(prefix="boxlane-pull-") as tmpdir:
         tmp = pathlib.Path(tmpdir)
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-            for member in tf.getmembers():
-                # Prevent path traversal
-                mpath = pathlib.Path(member.name)
-                if mpath.is_absolute() or ".." in mpath.parts:
-                    continue
-                try:
-                    tf.extract(member, path=tmp, filter="data")
-                except tarfile.FilterError:
-                    continue
+        try:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    # Prevent path traversal
+                    mpath = pathlib.Path(member.name)
+                    if mpath.is_absolute() or ".." in mpath.parts:
+                        continue
+                    try:
+                        tf.extract(member, path=tmp, filter="data")
+                    except (tarfile.FilterError, tarfile.TarError, EOFError, OSError, zlib.error):
+                        continue
+        except (tarfile.TarError, EOFError, OSError, zlib.error):
+            return 0
         for idx, (_remote_rel, local_dst) in enumerate(specs):
             src = tmp / f"pull_{idx}"
             if src.is_symlink() or not src.exists():
                 continue
-            dst = pathlib.Path(local_dst)
-            if not dst.is_absolute():
-                dst = dest_root / dst
+            raw_dst = (local_dst or "").strip()
+            if not raw_dst:
+                continue
+            dst = pathlib.Path(raw_dst)
+            is_abs = dst.is_absolute()
+            if not is_abs:
+                candidate = dest_root / dst
+                if not _is_within(candidate, dest_root_res):
+                    continue
+                dst = candidate
             if src.is_dir():
+                if dst.is_symlink():
+                    if not is_abs:
+                        continue
+                    dst.unlink()
                 dst.mkdir(parents=True, exist_ok=True)
                 for root, dirs, files in os.walk(src):
                     dirs[:] = [d for d in dirs if not (pathlib.Path(root) / d).is_symlink()]
                     rel_root = pathlib.Path(root).relative_to(src)
-                    (dst / rel_root).mkdir(parents=True, exist_ok=True)
+                    target_dir = dst / rel_root
+                    if not is_abs and not _is_within(target_dir, dest_root_res):
+                        continue
+                    target_dir.mkdir(parents=True, exist_ok=True)
                     for fname in files:
                         sfile = pathlib.Path(root) / fname
                         if sfile.is_symlink() or not sfile.is_file():
                             continue
-                        dfile = dst / rel_root / fname
+                        dfile = target_dir / fname
                         if dfile.is_symlink():
+                            if not is_abs and not _is_within(dfile, dest_root_res):
+                                continue
                             dfile.unlink()
+                        if not is_abs and not _is_within(dfile, dest_root_res):
+                            continue
                         shutil.copyfile(sfile, dfile)
                         extracted += 1
             elif src.is_file():
+                if not is_abs and not _is_within(dst, dest_root_res):
+                    continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.is_symlink():
                     dst.unlink()

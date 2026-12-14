@@ -61,17 +61,101 @@ _LEAD_ENV_RE = re.compile(
 )
 
 
+def _split_unquoted_segments(text: str) -> list[str]:
+    """Split a shell command on unquoted &&, ||, |&, |, ;, and newlines while respecting quotes and escapes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            two = text[i : i + 2]
+            if two in ("&&", "||", "|&"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 2
+                continue
+            if ch in (";", "\n") or (ch == "|" and not (i > 0 and text[i - 1] == ">")):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unwrap_shell_c(seg: str) -> str | None:
+    """Unwrap a single `sh -c '...'` or `bash -lc '...'` argument if the whole segment is wrapped."""
+    m = re.match(r"^(?:sh|bash)\s+-(?:l?c)\s+(['\"])(.*)\1$", seg, re.DOTALL)
+    if not m:
+        return None
+    q, inner = m.group(1), m.group(2)
+    if q == "'":
+        if "'" in inner:
+            return None
+        return inner.strip()
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n and inner[i + 1] in ('"', "\\", "$", "`"):
+            out.append(inner[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            return None
+        out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
 def _command_segments(cmd: str) -> list[str]:
     text = (cmd or "").strip()
     if not text:
         return []
-    # Unwrap `sh -c '...'` or `bash -lc '...'` wrapper if present
-    m = re.match(r"^(?:sh|bash)\s+-(?:l?c)\s+(['\"])(.*)\1$", text, re.DOTALL)
-    if m:
-        text = m.group(2).strip()
-    parts = re.split(r"\s*(?:&&|\|\||;|\n)\s*", text)
+    raw_parts = _split_unquoted_segments(text)
+    expanded: list[str] = []
+    for p in raw_parts:
+        inner = _unwrap_shell_c(p)
+        if inner:
+            expanded.extend(_split_unquoted_segments(inner))
+        else:
+            expanded.append(p)
     cleaned: list[str] = []
-    for p in parts:
+    for p in expanded:
         seg = _LEAD_ENV_RE.sub("", p.strip()).strip()
         if seg:
             cleaned.append(seg)

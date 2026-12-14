@@ -38,6 +38,14 @@ def lane_skip_reason(
         return f"unknown provider `{provider}`"
     if is_browser and not lane.get("supports_browser", True):
         return "no browser support"
+    if (
+        is_browser
+        and provider != "modal"
+        and "browser_slots" in lane
+        and lane.get("browser_slots") is not None
+        and int(lane.get("browser_slots", 1)) <= 0
+    ):
+        return "no browser slots configured"
     if uses_docker and not lane.get("supports_docker", False):
         return "no Docker support"
     max_t = int(lane.get("max_timeout_sec", 600))
@@ -75,10 +83,10 @@ def _health_check_from_map(health_map: dict[str, dict[str, Any]], key: str) -> t
 def _slot_accepts(sinfo: dict[str, Any], *, is_browser: bool, exclusive_browser: bool = True) -> bool:
     if exclusive_browser:
         if is_browser:
-            return not bool(sinfo.get("any_busy"))
+            return int(sinfo.get("browser_total", 0)) > 0 and not bool(sinfo.get("any_busy"))
         return int(sinfo.get("browser_busy", 0)) == 0 and int(sinfo.get("job_busy", 0)) < int(sinfo.get("job_total", 0))
     if is_browser:
-        return int(sinfo.get("browser_busy", 0)) < int(sinfo.get("browser_total", 0))
+        return int(sinfo.get("browser_total", 0)) > 0 and int(sinfo.get("browser_busy", 0)) < int(sinfo.get("browser_total", 0))
     return int(sinfo.get("job_busy", 0)) < int(sinfo.get("job_total", 0))
 
 
@@ -231,7 +239,12 @@ def _check_lane_ready_memoized(
             max_slots = drv._max_slots(lane) if hasattr(drv, "_max_slots") else max(1, int(lane.get("job_slots", lane.get("max_slots_per_profile", 8))))
             total_used = float(budget.get("used") or 0.0)
             chosen: str | None = None
+            last_health_reason = ""
             for prof in insts:
+                p_ok, p_reason = _health_check_from_map(health_map, f"modal:{lane_id}:{prof}")
+                if not p_ok:
+                    last_health_reason = p_reason
+                    continue
                 if len(insts) > 1 and total_used >= cap_per:
                     prof_used = entry.setdefault("modal_prof_used", {})
                     if prof not in prof_used:
@@ -245,7 +258,7 @@ def _check_lane_ready_memoized(
             if chosen is not None:
                 res = (True, "ready", chosen)
             else:
-                res = (False, str(budget.get("reason") or "all Modal slots busy"), None)
+                res = (False, str(budget.get("reason") or last_health_reason or "all Modal slots busy"), None)
     elif provider == "freestyle":
         cap = float(lane.get("monthly_vcpu_hrs_cap", 180.0))
         used = float(budget.get("used") or 0.0)
@@ -437,14 +450,17 @@ def _pick_untried_instance(
         return None
 
     job_slots = int(lane.get("job_slots", 2))
-    browser_slots = int(lane.get("browser_slots", 1))
+    raw_bs = lane.get("browser_slots")
+    browser_slots = int(1 if raw_bs is None else raw_bs)
+    if is_browser and browser_slots <= 0:
+        return None
     for cand in remaining:
         h_ok, _ = health.check(f"{provider}:{lane_id}:{cand}")
         if not h_ok:
             continue
         info = slots.inspect_instance_slots(lane_id, cand, job_slots=job_slots, browser_slots=browser_slots)
         if is_browser:
-            if not info["any_busy"]:
+            if int(info.get("browser_total", 0)) > 0 and not info["any_busy"]:
                 return cand
         else:
             if info["browser_busy"] == 0 and info["job_busy"] < info["job_total"]:
@@ -702,18 +718,22 @@ def fleet_snapshot() -> dict[str, Any]:
                 job_cap_eff = drv._max_slots(lane)
             else:
                 job_cap_eff = int(lane.get("job_slots", lane.get("max_slots_per_profile", 2)))
-            browser_cap_eff = (
-                job_cap_eff
-                if lane["provider"] == "modal"
-                else int(lane.get("browser_slots", 1 if lane.get("supports_browser", True) else 0))
-            )
+            if lane["provider"] == "modal":
+                browser_cap_eff = job_cap_eff if lane.get("supports_browser", True) else 0
+                probe_browser_slots = 0
+            else:
+                raw_bs = lane.get("browser_slots")
+                browser_cap_eff = int((1 if lane.get("supports_browser", True) else 0) if raw_bs is None else raw_bs)
+                probe_browser_slots = browser_cap_eff
             sinfo = slots.inspect_instance_slots(
                 lane["id"],
                 inst,
                 job_slots=job_cap_eff,
-                browser_slots=browser_cap_eff,
+                browser_slots=probe_browser_slots,
                 flocks=flocks,
             )
+            if lane["provider"] == "modal":
+                sinfo["browser_total"] = browser_cap_eff
             inst_slots[inst] = sinfo
             total_job_busy += sinfo["job_busy"]
             total_job_cap += sinfo["job_total"]
@@ -728,7 +748,10 @@ def fleet_snapshot() -> dict[str, Any]:
                 all_jobs.append(job)
 
             hkey_candidates = [f"{lane['provider']}:{lane['id']}:{inst}", f"{lane['provider']}:{lane['id']}"]
-            h_entry = next((health_map[k] for k in hkey_candidates if k in health_map), {"ok": True, "tripped": False})
+            h_entry = (
+                next((health_map[k] for k in hkey_candidates if k in health_map and health_map[k].get("tripped")), None)
+                or next((health_map[k] for k in hkey_candidates if k in health_map), {"ok": True, "tripped": False})
+            )
             inst_states.append({
                 **sinfo,
                 "health": h_entry,

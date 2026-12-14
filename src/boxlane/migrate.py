@@ -1,13 +1,65 @@
 """Migrate legacy `vps-offload` routing, credentials, and usage/event ledgers into Boxlane."""
 from __future__ import annotations
 
+import copy
 import json
+import os
 import pathlib
-import shutil
+import threading
 from typing import Any
 
 from boxlane import config, paths
 from boxlane.security import save_credentials
+
+
+def _merge_jsonl_lines(src: pathlib.Path, dst: pathlib.Path) -> tuple[int, int]:
+    """Merge non-empty JSONL lines from `src` into `dst` without overwriting existing rows.
+
+    Preserves order and deduplicates exact lines. Writes atomically via a temp file when new
+    lines are added. Returns `(incoming_count, added_count)`.
+    """
+    incoming = [
+        ln.strip()
+        for ln in src.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ln.strip()
+    ]
+    if not incoming:
+        return 0, 0
+    existing: list[str] = []
+    if dst.is_file():
+        existing = [
+            ln.strip()
+            for ln in dst.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip()
+        ]
+    seen = set(existing)
+    merged = list(existing)
+    added = 0
+    for ln in incoming:
+        if ln not in seen:
+            seen.add(ln)
+            merged.append(ln)
+            added += 1
+    if added > 0:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text("\n".join(merged) + "\n", encoding="utf-8")
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    return len(incoming), added
+
+
+def _ensure_chmod_600(path: pathlib.Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
@@ -19,6 +71,7 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
     h = base_home or paths.home_dir()
     paths.ensure_dirs()
     report: dict[str, Any] = {
+        "ok": True,
         "lanes_imported": 0,
         "credentials_imported": [],
         "ledgers_imported": [],
@@ -30,7 +83,9 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
         raise FileNotFoundError(f"Legacy routing config not found at {legacy_routing}")
 
     raw = json.loads(legacy_routing.read_text(encoding="utf-8"))
-    raw_stages = raw.get("stages") or raw.get("lanes") or []
+    raw_stages = (raw.get("stages") or raw.get("lanes") or []) if isinstance(raw, dict) else []
+    if not isinstance(raw_stages, list):
+        raw_stages = []
     lanes: list[dict[str, Any]] = []
 
     # Load legacy Altare config if present (host/user/port/identity_file)
@@ -45,7 +100,7 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
             pass
 
     for st in raw_stages:
-        if not isinstance(st, dict):
+        if not isinstance(st, dict) or not st:
             continue
         lane = dict(st)
         prov = str(lane.pop("kind", None) or lane.get("provider") or "local").strip().lower()
@@ -64,6 +119,19 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
                 lane["identity_file"] = altare_cfg["ssh_key"]
         lanes.append(lane)
 
+    if not lanes:
+        return {
+            "ok": False,
+            "reason": "no valid lanes found in legacy routing.json",
+            "lanes_imported": 0,
+            "credentials_imported": [],
+            "ledgers_imported": [],
+            "events_imported": 0,
+        }
+
+    if not any(l.get("provider") == "local" for l in lanes):
+        lanes.append(copy.deepcopy(config.DEFAULT_CONFIG["lanes"][0]))
+
     cfg = config.load_config()
     cfg["lanes"] = lanes
     config.save_config(cfg)
@@ -80,7 +148,8 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
         if key_file.is_file():
             val = key_file.read_text(encoding="utf-8").strip()
             if val:
-                save_credentials(prov, {"api_key": val})
+                cred_path = save_credentials(prov, {"api_key": val})
+                _ensure_chmod_600(cred_path)
                 report["credentials_imported"].append(prov)
 
     if altare_cfg:
@@ -92,10 +161,11 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
         if altare_cfg.get("ssh_key") and "identity_file" not in clean_alt:
             clean_alt["identity_file"] = altare_cfg["ssh_key"]
         if clean_alt:
-            save_credentials("altare", clean_alt)
+            cred_path = save_credentials("altare", clean_alt)
+            _ensure_chmod_600(cred_path)
             report["credentials_imported"].append("altare")
 
-    # Copy existing usage ledgers so monthly/lifetime caps do not reset to 0
+    # Non-destructively merge existing usage ledgers so monthly/lifetime caps stay continuous
     ledger_sources = [
         ("modal", h / ".local" / "state" / "modal-offload" / "usage.jsonl"),
         ("freestyle", h / ".local" / "state" / "freestyle-offload" / "usage.jsonl"),
@@ -107,9 +177,9 @@ def migrate_legacy_vps(base_home: pathlib.Path | None = None) -> dict[str, Any]:
     for prov, src in ledger_sources:
         if src.is_file():
             dst = paths.usage_log_path(prov)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            report["ledgers_imported"].append(prov)
+            incoming_count, _added_count = _merge_jsonl_lines(src, dst)
+            if incoming_count > 0:
+                report["ledgers_imported"].append(prov)
 
     # Migrate recent dispatch history into Boxlane's events.jsonl if empty
     legacy_events = h / ".local" / "state" / "vps-offload" / "events.jsonl"
