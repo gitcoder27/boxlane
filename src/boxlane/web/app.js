@@ -4,9 +4,11 @@
   const state = {
     fleet: null,
     preflight: null,
+    doctor: null,
     hooks: [],
     hookGuides: [],
     history: null,
+    seenHistoryLanes: new Set(),
     tab: "topology",
     scenario: "live",
     laneFilter: "all",
@@ -33,6 +35,7 @@
     pgHistoryIdx: -1,
     activeRunId: null,
     activeRunController: null,
+    activeRunCancelled: false,
     lastFleetTopologySig: "",
     lastOriginsSig: "",
     lastCatalogSig: "",
@@ -297,7 +300,7 @@
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.title = "Click to dismiss";
-    el.innerHTML = `<span class="status-dot ${kind === "err" ? "dot-danger" : "dot-ok"}"></span><span>${esc(msg)}</span>`;
+    el.innerHTML = `<span class="status-dot ${kind === "err" ? "dot-danger" : kind === "warn" ? "dot-warn" : "dot-ok"}"></span><span>${esc(msg)}</span>`;
     el.onclick = () => el.remove();
     stack.appendChild(el);
     while (stack.children.length > 3) stack.firstElementChild.remove();
@@ -1238,9 +1241,11 @@
           <button class="route-exit-btn" id="btnExitSim" type="button">Back to live</button>
         `;
       } else {
+        const reasonTxt = scen.reason ? String(scen.reason).trim() : "";
         readout.innerHTML = `
           <span class="status-dot dot-warn"></span>
           <span class="route-target">No eligible lane for ${esc(scenLabel)}</span>
+          ${reasonTxt ? `<span class="route-reason" title="${esc(reasonTxt)}">· ${esc(reasonTxt)}</span>` : ""}
           <button class="route-exit-btn" id="btnExitSim" type="button">Back to live</button>
         `;
       }
@@ -1286,12 +1291,19 @@
       sel: state.selectedLaneId,
       selJob: state.selectedJobSlotId,
       hit: simActive ? scen.selected_lane : null,
+      scenReason: simActive ? (scen.reason || "") : "",
       skips: skipMap,
       lat: state.latencies,
       lanes: visibleLanes.map((l) => [
         l.id, l.stage, l.label, l.state, l.enabled,
         l.slots.job_busy, l.slots.job_total, l.slots.browser_busy,
-        l.budget?.pct, l.ready_reason,
+        l.budget?.pct, l.budget?.ok, l.budget?.label, l.ready_reason,
+        (l.instances || []).map((i) => [
+          i.instance,
+          Boolean(i.health?.tripped),
+          Math.ceil(Number(i.health?.remaining_sec || 0)),
+          i.health?.reason || "",
+        ]),
         (l.active_jobs || []).map((j) => [j.slot_id, j.project, j.summary, j.origin_id, j.workload]),
       ]),
     });
@@ -1878,15 +1890,27 @@
 
     const instancesHtml = (lane.instances || [])
       .map((inst) => {
-        const tripped = inst.health && inst.health.tripped;
+        const tripped = Boolean(inst.health && inst.health.tripped);
         const stDot = tripped ? "dot-danger" : inst.any_busy ? "dot-info dot-pulse" : "dot-ok";
+        const remSec = tripped ? Math.max(0, Math.ceil(Number(inst.health.remaining_sec || 0))) : 0;
+        const reason = tripped ? String(inst.health.reason || "circuit breaker tripped").trim() : "";
         return `
-          <div class="instance-row">
-            <div class="instance-left">
-              <span class="status-dot ${stDot}"></span>
-              <span class="instance-name" title="${esc(inst.instance)}">${esc(inst.instance)}</span>
+          <div class="instance-row${tripped ? " is-tripped" : ""}">
+            <div class="instance-row-top">
+              <div class="instance-left">
+                <span class="status-dot ${stDot}"></span>
+                <span class="instance-name" title="${esc(inst.instance)}">${esc(inst.instance)}</span>
+              </div>
+              <span class="meta-mono">${inst.job_busy}/${inst.job_total}j · ${inst.browser_busy}/${inst.browser_total}b</span>
             </div>
-            <span class="meta-mono">${inst.job_busy}/${inst.job_total}j · ${inst.browser_busy}/${inst.browser_total}b</span>
+            ${
+              tripped
+                ? `<div class="instance-health-detail">
+                    <span class="instance-health-reason" title="${esc(reason)}">${esc(reason)}</span>
+                    <span class="instance-cooldown-chip">cooldown ${remSec}s</span>
+                  </div>`
+                : ""
+            }
           </div>`;
       })
       .join("");
@@ -2950,7 +2974,8 @@
       if (sim.selected_lane) {
         el.innerHTML = `<span class="status-dot dot-ok"></span><span>Will route →</span><span class="route-target">#${sim.selected_stage} ${esc(sim.selected_lane)}</span><span>(${esc(sim.provider)})</span>`;
       } else {
-        el.innerHTML = `<span class="status-dot dot-warn"></span><span class="route-target">No eligible lane</span>`;
+        const reasonTxt = sim.reason ? String(sim.reason).trim() : "";
+        el.innerHTML = `<span class="status-dot dot-warn"></span><span class="route-target">No eligible lane</span>${reasonTxt ? `<span class="route-reason" title="${esc(reasonTxt)}">· ${esc(reasonTxt)}</span>` : ""}`;
       }
     } catch {}
   }
@@ -3047,6 +3072,34 @@
     });
   }
 
+  const MAX_PG_STREAM_NODES = 2000;
+  const MAX_PG_BUF_CHARS = 524288;
+
+  function appendPgChunk(targetEl, html) {
+    if (!targetEl || !html) return;
+    targetEl.insertAdjacentHTML("beforeend", html);
+    if (targetEl.childNodes.length > MAX_PG_STREAM_NODES) {
+      let notice = targetEl.firstElementChild;
+      if (!notice || !notice.classList.contains("pg-trunc-notice")) {
+        notice = document.createElement("div");
+        notice.className = "pg-trunc-notice";
+        notice.textContent = "… earlier output truncated …";
+        targetEl.insertBefore(notice, targetEl.firstChild);
+      }
+      while (targetEl.childNodes.length > MAX_PG_STREAM_NODES) {
+        const oldest = notice.nextSibling;
+        if (!oldest) break;
+        oldest.remove();
+      }
+    }
+  }
+
+  function appendPgBuf(buf, text) {
+    const next = buf + text;
+    if (next.length <= MAX_PG_BUF_CHARS) return next;
+    return "… earlier output truncated …\n" + next.slice(-MAX_PG_BUF_CHARS);
+  }
+
   async function runPlayground() {
     if (state.readOnly) return;
     const btn = $("btnPgRun");
@@ -3054,8 +3107,9 @@
     const cmd = $("pgCmd").value.trim();
     if (!cmd) return;
 
-    const runId = `run_${Date.now().toString(36)}`;
+    const runId = `pg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     state.activeRunId = runId;
+    state.activeRunCancelled = false;
     const ctrl = new AbortController();
     state.activeRunController = ctrl;
 
@@ -3107,6 +3161,32 @@
 
     const envList = ($("pgEnv")?.value || "").split(",").map((s) => s.trim()).filter((s) => s.includes("="));
     const pullList = ($("pgPull")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+
+    const applyPgCancelledUi = (elapsedSec, laneMeta = metaInfo) => {
+      setStepperPhase("done", false);
+      if (timerEl) timerEl.textContent = `${elapsedSec}s`;
+      const mEl = $("pgExecMeta");
+      if (mEl) {
+        const laneHtml =
+          laneMeta && laneMeta.lane_id && laneMeta.lane_id !== "..."
+            ? `<span>lane <strong>${esc(laneMeta.lane_id)}</strong></span><span>${esc(laneMeta.provider || "")}${laneMeta.instance ? `:${esc(laneMeta.instance)}` : ""}</span>`
+            : "";
+        mEl.innerHTML = `
+          <span class="status-pill warn">CANCELLED</span>
+          ${laneHtml}
+          <span>${elapsedSec}s</span>
+        `;
+      }
+      if (bodyEl && !bodyEl.querySelector(".pg-cancel-footer")) {
+        const footer = document.createElement("div");
+        footer.className = "pg-cancel-footer";
+        footer.textContent = sawOutput
+          ? "Execution cancelled by user — partial output preserved above."
+          : "Execution cancelled by user.";
+        bodyEl.appendChild(footer);
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+      }
+    };
 
     try {
       const res = await fetch("/api/run/stream", {
@@ -3163,17 +3243,17 @@
             if (ph) ph.remove();
           }
           if (evt.stream === "stderr") {
-            stderrBuf += text;
+            stderrBuf = appendPgBuf(stderrBuf, text);
             hasStderr = true;
             if (stderrEl) {
               stderrEl.hidden = false;
-              stderrEl.insertAdjacentHTML("beforeend", ansiToHtml(text, stderrAnsi));
+              appendPgChunk(stderrEl, ansiToHtml(text, stderrAnsi));
             }
           } else {
-            stdoutBuf += text;
+            stdoutBuf = appendPgBuf(stdoutBuf, text);
             hasStdout = true;
             if (stdoutEl) {
-              stdoutEl.insertAdjacentHTML("beforeend", ansiToHtml(text, stdoutAnsi));
+              appendPgChunk(stdoutEl, ansiToHtml(text, stdoutAnsi));
             }
           }
           if (bodyEl) {
@@ -3201,20 +3281,26 @@
       if (lineBuf.trim()) handleStreamLine(lineBuf);
 
       const fin = finalEvt || { ok: false, rc: 1, lane_id: metaInfo.lane_id, provider: metaInfo.provider, instance: metaInfo.instance, duration_sec: 0 };
-      setStepperPhase("done", fin.ok);
-      if (timerEl) timerEl.textContent = `${fin.duration_sec}s`;
+      const wasCancelled = state.activeRunCancelled || Boolean(fin.reason && /cancelled/i.test(fin.reason));
+      if (wasCancelled) {
+        const elapsedSec = fin.duration_sec || Number(((performance.now() - startedAt) / 1000).toFixed(1));
+        applyPgCancelledUi(elapsedSec, fin);
+      } else {
+        setStepperPhase("done", fin.ok);
+        if (timerEl) timerEl.textContent = `${fin.duration_sec}s`;
 
-      const mEl = $("pgExecMeta");
-      if (mEl) {
-        mEl.innerHTML = `
-          <span class="status-pill ${fin.ok ? "ok" : "err"}">EXIT ${fin.rc}</span>
-          <span>lane <strong>${esc(fin.lane_id)}</strong></span>
-          <span>${esc(fin.provider)}:${esc(fin.instance || "")}</span>
-          <span>${fin.duration_sec}s</span>
-        `;
-      }
-      if (!hasStdout && !hasStderr && stdoutEl) {
-        stdoutEl.innerHTML = `<span class="ansi-dim">(no output)</span>`;
+        const mEl = $("pgExecMeta");
+        if (mEl) {
+          mEl.innerHTML = `
+            <span class="status-pill ${fin.ok ? "ok" : "err"}">EXIT ${fin.rc}</span>
+            <span>lane <strong>${esc(fin.lane_id)}</strong></span>
+            <span>${esc(fin.provider)}:${esc(fin.instance || "")}</span>
+            <span>${fin.duration_sec}s</span>
+          `;
+        }
+        if (!hasStdout && !hasStderr && stdoutEl) {
+          stdoutEl.innerHTML = `<span class="ansi-dim">(no output)</span>`;
+        }
       }
 
       state.pgSessionRuns.unshift({ cmd, ok: fin.ok, rc: fin.rc, lane_id: fin.lane_id, duration_sec: fin.duration_sec });
@@ -3224,19 +3310,26 @@
       await loadFleet({ silent: true });
     } catch (e) {
       setStepperPhase("done", false);
-      out.innerHTML = `
-        <div class="pg-exec-head">
-          <div class="pg-exec-meta">
-            <span class="status-pill err">ERROR</span>
-            <span>${e.name === "AbortError" ? "Execution cancelled" : "Dispatch failed"}</span>
+      if (e.name === "AbortError" && (sawOutput || stdoutEl || stderrEl)) {
+        const elapsedSec = Number(((performance.now() - startedAt) / 1000).toFixed(1));
+        applyPgCancelledUi(elapsedSec, metaInfo);
+        loadFleet({ silent: true }).catch(() => {});
+      } else {
+        out.innerHTML = `
+          <div class="pg-exec-head">
+            <div class="pg-exec-meta">
+              <span class="status-pill err">ERROR</span>
+              <span>${e.name === "AbortError" ? "Execution cancelled" : "Dispatch failed"}</span>
+            </div>
           </div>
-        </div>
-        <div class="pg-exec-body" style="color:#ff8c91;">${esc(e.message)}</div>
-      `;
+          <div class="pg-exec-body" style="color:#ff8c91;">${esc(e.message)}</div>
+        `;
+      }
     } finally {
       clearInterval(timerIv);
       state.activeRunId = null;
       state.activeRunController = null;
+      state.activeRunCancelled = false;
       btn.disabled = state.readOnly;
       btn.innerHTML = `${ICONS.play}<span>Dispatch</span>`;
       cancelBtn.hidden = true;
@@ -3306,13 +3399,36 @@
     const h = state.history;
     if (!h) return;
 
-    // Populate lane filter options dynamically
+    // Populate lane filter options dynamically (configured lanes + extra historical/unrouted lanes)
     const laneSel = $("histLaneFilter");
-    if (laneSel && state.fleet) {
+    if (laneSel) {
       const cur = state.histFilters.lane;
-      laneSel.innerHTML =
-        `<option value="">All lanes</option>` +
-        state.fleet.lanes.map((l) => `<option value="${esc(l.id)}">${esc(l.label)}</option>`).join("");
+      const configuredLanes = (state.fleet && state.fleet.lanes) || [];
+      const configuredIds = new Set(configuredLanes.map((l) => l.id));
+      (h.lane_shares || []).forEach((s) => {
+        if (s && s.lane_id && !configuredIds.has(s.lane_id)) {
+          state.seenHistoryLanes.add(s.lane_id);
+        }
+      });
+      if ((h.unrouted_runs || 0) > 0 && !configuredIds.has("none")) {
+        state.seenHistoryLanes.add("none");
+      }
+      if (cur && !configuredIds.has(cur)) {
+        state.seenHistoryLanes.add(cur);
+      }
+      const extraLanes = Array.from(state.seenHistoryLanes)
+        .filter((id) => !configuredIds.has(id))
+        .sort((a, b) => (a === "none" ? -1 : b === "none" ? 1 : a.localeCompare(b)));
+
+      const opts = [
+        `<option value="">All lanes</option>`,
+        ...configuredLanes.map((l) => `<option value="${esc(l.id)}">${esc(l.label)}</option>`),
+        ...extraLanes.map((id) => {
+          const lbl = id === "none" ? "Unrouted (no eligible lane)" : `${id} (removed)`;
+          return `<option value="${esc(id)}">${esc(lbl)}</option>`;
+        }),
+      ];
+      laneSel.innerHTML = opts.join("");
       laneSel.value = cur;
     }
 
@@ -3321,7 +3437,10 @@
         ? `<span class="metric-val ${h.success_rate >= 90 ? "is-accent" : h.success_rate < 70 ? "is-warn" : ""}">${h.success_rate}</span><span class="metric-unit">%</span>`
         : `<span class="metric-val">—</span>`;
 
-    $("histKpis").innerHTML = `
+    const unroutedRuns = Number(h.unrouted_runs || 0);
+    const histKpisEl = $("histKpis");
+    histKpisEl.classList.toggle("has-5-cols", unroutedRuns > 0);
+    histKpisEl.innerHTML = `
       <div class="metric-cell">
         <span class="metric-label">Total runs</span>
         <div class="metric-value-row"><span class="metric-val">${h.total}</span></div>
@@ -3342,6 +3461,15 @@
         <div class="metric-value-row"><span class="metric-val">${h.spillovers}</span></div>
         <span class="metric-sub">Avg ${h.avg_duration_sec}s · ${formatDuration(h.total_duration_sec)} total</span>
       </div>
+      ${
+        unroutedRuns > 0
+          ? `<div class="metric-cell is-unrouted" id="histUnroutedKpi">
+              <span class="metric-label">Unrouted</span>
+              <div class="metric-value-row"><span class="metric-val is-warn">${unroutedRuns}</span></div>
+              <span class="metric-sub">No eligible lane (exit 125)</span>
+            </div>`
+          : ""
+      }
     `;
 
     renderTimelineChart(h.timeline);
@@ -3510,26 +3638,168 @@
   }
 
   // ---------- SYSTEM DOCTOR & CONFIG EXPORT DRAWER ----------
-  async function openDoctorDrawer() {
-    await loadPreflight();
-    const pf = state.preflight;
-    if (!pf) return;
-    $("detailTitle").textContent = "System diagnostics and settings";
-    $("detailSub").textContent = `Boxlane v${pf.version} · Python ${pf.python}`;
+  async function fetchDoctorReport() {
+    try {
+      const doc = await api("/api/doctor");
+      state.doctor = doc;
+      return doc;
+    } catch (e) {
+      if (e.message === "Authentication required") return null;
+      await loadPreflight();
+      const pf = state.preflight;
+      if (!pf) return null;
+      return {
+        version: pf.version,
+        python: pf.python,
+        ok: true,
+        paths: {
+          config_file: pf.config_path,
+          events_log: pf.events_path,
+          lock_dir: pf.lock_dir,
+        },
+        cli_tools: Object.fromEntries(Object.entries(pf.tools || {}).map(([k, v]) => [k, { available: Boolean(v), path: null }])),
+        python_sdks: Object.fromEntries(Object.entries(pf.sdks || {}).map(([k, v]) => [k, { installed: Boolean(v), origin: null }])),
+        credentials: null,
+        tripped_breakers: [],
+        hooks: null,
+        warnings: [],
+      };
+    }
+  }
 
-    const toolsRows = Object.entries(pf.tools || {})
-      .map(([k, ok]) => `<div class="kv"><span class="kv-k">${esc(k)} CLI</span><span class="kv-v ${ok ? "is-ready" : "is-warn"}">${ok ? "Installed" : "Not found"}</span></div>`)
+  function renderDoctorDrawerContent(doc) {
+    $("detailTitle").textContent = "System diagnostics and settings";
+    $("detailSub").textContent = `Boxlane v${doc.version} · Python ${doc.python}`;
+
+    const warnings = Array.isArray(doc.warnings) ? doc.warnings : [];
+    const breakers = Array.isArray(doc.tripped_breakers) ? doc.tripped_breakers : [];
+    const creds = doc.credentials || null;
+    const hooks = Array.isArray(doc.hooks) ? doc.hooks : null;
+    const pathsInfo = doc.paths || {};
+
+    const bannerHtml = warnings.length
+      ? `<div class="doctor-banner is-warn" id="doctorWarnings" role="status">
+          <div class="doctor-banner-head">
+            <span class="status-dot dot-warn"></span>
+            <strong>${warnings.length} diagnostic warning${warnings.length === 1 ? "" : "s"} detected</strong>
+          </div>
+          <ul class="doctor-warn-list">
+            ${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}
+          </ul>
+        </div>`
+      : `<div class="doctor-banner is-ok" id="doctorWarnings" role="status">
+          <div class="doctor-banner-head">
+            <span class="status-dot dot-ok"></span>
+            <strong>All system checks passed</strong>
+          </div>
+          <div class="meta-text">No active warnings, permission issues, or tripped circuit breakers.</div>
+        </div>`;
+
+    const breakersHtml = breakers.length
+      ? breakers
+          .map((b) => {
+            const remSec = Math.max(0, Math.ceil(Number(b.remaining_sec || 0)));
+            const fails = Number(b.failures ?? b.fails ?? 0);
+            const lid = String(b.lane_id || "");
+            const disabledAttr = state.readOnly
+              ? `disabled title="${READ_ONLY_TIP}"`
+              : !lid
+                ? `disabled title="No lane ID associated with breaker"`
+                : "";
+            return `
+              <div class="doctor-breaker-row" data-breaker-key="${esc(b.key)}">
+                <div class="doctor-breaker-info">
+                  <div class="doctor-breaker-head">
+                    <span class="status-dot dot-danger"></span>
+                    <span class="mono doctor-breaker-key">${esc(b.key)}</span>
+                    <span class="instance-cooldown-chip">cooldown ${remSec}s</span>
+                    ${fails > 0 ? `<span class="meta-mono">${fails} fail${fails === 1 ? "" : "s"}</span>` : ""}
+                  </div>
+                  <div class="doctor-breaker-reason">${esc(b.reason || "Circuit breaker tripped")}</div>
+                </div>
+                <button class="btn btn-sm" type="button" data-reset-breaker-lane="${esc(lid)}" ${disabledAttr}>${ICONS.reset}<span>Reset</span></button>
+              </div>`;
+          })
+          .join("")
+      : `<div class="meta-text">No tripped circuit breakers.</div>`;
+
+    let credsHtml = "";
+    if (creds) {
+      const files = Array.isArray(creds.files) ? creds.files : [];
+      const dirStatus = !creds.exists
+        ? `<span class="kv-v">Not created yet</span>`
+        : `<span class="kv-v ${creds.dir_ok ? "is-ready" : "is-warn"}">${esc(creds.dir_mode || "present")}${creds.dir_ok ? " · OK" : " (expected 0o700)"}</span>`;
+      const fileRows = files.length
+        ? files
+            .map(
+              (f) =>
+                `<div class="kv"><span class="kv-k mono">${esc(f.name)}</span><span class="kv-v ${f.ok ? "is-ready" : "is-warn"}">${esc(f.mode)}${f.ok ? " · OK" : " (expected 0o600)"}</span></div>`
+            )
+            .join("")
+        : `<div class="meta-text">No saved credential files yet.</div>`;
+      credsHtml = `
+        <div class="drawer-section" id="doctorCredentials">
+          <div class="drawer-sec-title">Credential file permissions</div>
+          <div class="kv"><span class="kv-k">Credentials dir</span>${dirStatus}</div>
+          ${fileRows}
+        </div>`;
+    }
+
+    let hooksHtml = "";
+    if (hooks) {
+      const hookRows = hooks.length
+        ? hooks
+            .map((h) => {
+              let valHtml = `<span class="kv-v">Not detected</span>`;
+              if (h.json_valid === false) {
+                valHtml = `<span class="kv-v is-danger" title="${esc(h.json_error || "")}">Invalid JSON${h.json_error ? `: ${esc(h.json_error)}` : ""}</span>`;
+              } else if (h.installed) {
+                valHtml = `<span class="kv-v is-ready">Installed · Valid JSON</span>`;
+              } else if (h.config_exists || h.detected) {
+                valHtml = `<span class="kv-v">Detected · Valid JSON</span>`;
+              }
+              return `<div class="kv"><span class="kv-k">${esc(h.name || h.id)}</span>${valHtml}</div>`;
+            })
+            .join("")
+        : `<div class="meta-text">No agent harness configs found.</div>`;
+      hooksHtml = `
+        <div class="drawer-section" id="doctorHooks">
+          <div class="drawer-sec-title">Agent hooks integrity</div>
+          ${hookRows}
+        </div>`;
+    }
+
+    const toolsObj = doc.cli_tools || {};
+    const toolsRows = Object.entries(toolsObj)
+      .map(([k, info]) => {
+        const ok = typeof info === "object" && info !== null ? Boolean(info.available) : Boolean(info);
+        const toolPath = typeof info === "object" && info !== null && info.path ? info.path : "";
+        return `<div class="kv"><span class="kv-k">${esc(k)} CLI</span><span class="kv-v ${ok ? "is-ready" : "is-warn"}" title="${esc(toolPath)}">${ok ? "Installed" : "Not found"}</span></div>`;
+      })
       .join("");
-    const sdkRows = Object.entries(pf.sdks || {})
-      .map(([k, ok]) => `<div class="kv"><span class="kv-k">${esc(k)} SDK</span><span class="kv-v ${ok ? "is-ready" : "is-warn"}">${ok ? "Installed" : `pip install "boxlane[${k}]"`}</span></div>`)
+    const sdksObj = doc.python_sdks || {};
+    const sdkRows = Object.entries(sdksObj)
+      .map(([k, info]) => {
+        const ok = typeof info === "object" && info !== null ? Boolean(info.installed) : Boolean(info);
+        return `<div class="kv"><span class="kv-k">${esc(k)} SDK</span><span class="kv-v ${ok ? "is-ready" : "is-warn"}">${ok ? "Installed" : `pip install "boxlane[${k}]"`}</span></div>`;
+      })
       .join("");
 
     $("detailBody").innerHTML = `
+      ${bannerHtml}
+      <div class="drawer-section" id="doctorBreakers">
+        <div class="drawer-sec-title">Circuit breakers${breakers.length ? ` (${breakers.length} tripped)` : ""}</div>
+        <div class="doctor-breakers-list">${breakersHtml}</div>
+      </div>
+      ${credsHtml}
+      ${hooksHtml}
       <div class="drawer-section">
         <div class="drawer-sec-title">Local paths</div>
-        <div class="kv"><span class="kv-k">Routing config</span><span class="kv-v">${esc(pf.config_path)}</span></div>
-        <div class="kv"><span class="kv-k">Dispatch ledger</span><span class="kv-v">${esc(pf.events_path)}</span></div>
-        <div class="kv"><span class="kv-k">Slot lock dir</span><span class="kv-v">${esc(pf.lock_dir)}</span></div>
+        <div class="kv"><span class="kv-k">Routing config</span><span class="kv-v">${esc(pathsInfo.config_file || "")}</span></div>
+        ${pathsInfo.credentials_dir ? `<div class="kv"><span class="kv-k">Credentials dir</span><span class="kv-v">${esc(pathsInfo.credentials_dir)}</span></div>` : ""}
+        <div class="kv"><span class="kv-k">Dispatch ledger</span><span class="kv-v">${esc(pathsInfo.events_log || "")}</span></div>
+        <div class="kv"><span class="kv-k">Slot lock dir</span><span class="kv-v">${esc(pathsInfo.lock_dir || "")}</span></div>
+        ${pathsInfo.health_file ? `<div class="kv"><span class="kv-k">Health state</span><span class="kv-v">${esc(pathsInfo.health_file)}</span></div>` : ""}
       </div>
       <div class="drawer-section">
         <div class="drawer-sec-title">CLI tools</div>
@@ -3548,6 +3818,28 @@
         </div>
       </div>
     `;
+
+    $("detailBody").querySelectorAll("[data-reset-breaker-lane]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (state.readOnly) return;
+        const laneId = btn.dataset.resetBreakerLane;
+        if (!laneId) return;
+        btn.disabled = true;
+        try {
+          const res = await api("/api/action", {
+            method: "POST",
+            body: JSON.stringify({ action: "reset_health", lane_id: laneId }),
+          });
+          toast(res.message || `Cleared breaker for ${laneId}`);
+          await loadFleet();
+          const refreshed = await fetchDoctorReport();
+          if (refreshed) renderDoctorDrawerContent(refreshed);
+        } catch (e) {
+          toast(e.message, "err");
+          btn.disabled = state.readOnly;
+        }
+      };
+    });
 
     $("btnExportCfg").onclick = async () => {
       try {
@@ -3569,11 +3861,21 @@
         const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "reset_health" }) });
         toast(res.message);
         await loadFleet();
+        const refreshed = await fetchDoctorReport();
+        if (refreshed) renderDoctorDrawerContent(refreshed);
       } catch (e) {
         toast(e.message, "err");
       }
     };
-    lockBodyForModal($("detailModal"));
+  }
+
+  async function openDoctorDrawer() {
+    const doc = await fetchDoctorReport();
+    if (!doc) return;
+    renderDoctorDrawerContent(doc);
+    if ($("detailModal").hidden) {
+      lockBodyForModal($("detailModal"));
+    }
   }
 
   // ---------- COMMAND PALETTE (Cmd/Ctrl+K) ----------
@@ -3785,7 +4087,9 @@
     btn.disabled = true;
     try {
       const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "pause_all" }) });
-      toast(res.message || "Paused idle cloud VMs");
+      const msg = res.message || "Paused idle cloud VMs";
+      const hasSkippedBusy = Array.isArray(res.skipped_busy) && res.skipped_busy.length > 0;
+      toast(msg, hasSkippedBusy ? "warn" : "ok");
       await loadFleet();
     } catch (e) {
       toast(e.message, "err");
@@ -3963,6 +4267,7 @@
   // Playground controls
   $("btnPgRun").onclick = runPlayground;
   $("btnPgCancel").onclick = async () => {
+    state.activeRunCancelled = true;
     if (state.activeRunId) {
       try {
         await api("/api/run/cancel", { method: "POST", body: JSON.stringify({ run_id: state.activeRunId }) });
