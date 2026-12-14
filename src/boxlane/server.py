@@ -25,7 +25,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boxlane import __version__, config, gate, health, ledger, paths, platform as bl_platform, router, slots
+from boxlane import __version__, config, diagnostics, gate, health, ledger, paths, platform as bl_platform, router, slots
 from boxlane.demo import DemoSandbox
 from boxlane.providers import get_driver, list_catalog
 from boxlane.providers.base import RunRequest
@@ -221,6 +221,112 @@ def _parse_positive_float(
     if not math.isfinite(num) or num <= 0:
         raise ValueError(f"invalid {field_name}")
     return num
+
+
+def _parse_nonneg_float(
+    val: Any,
+    default: float | None = None,
+    *,
+    field_name: str = "value",
+) -> float:
+    """Strictly parse a non-negative finite float, rejecting booleans, NaN/Inf, negatives, and invalid strings."""
+    if val is None:
+        if default is not None:
+            return default
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, bool):
+        raise ValueError(f"invalid {field_name}")
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"invalid {field_name}")
+        try:
+            num = float(s)
+        except ValueError:
+            raise ValueError(f"invalid {field_name}") from None
+    else:
+        raise ValueError(f"invalid {field_name}")
+    if not math.isfinite(num) or num < 0:
+        raise ValueError(f"invalid {field_name}")
+    return num
+
+
+_LANE_INT_FIELDS: tuple[tuple[str, int, int], ...] = (
+    ("max_timeout_sec", 5, 86400),
+    ("job_slots", 1, 64),
+    ("browser_slots", 0, 64),
+    ("max_slots_per_profile", 1, 64),
+    ("port", 1, 65535),
+)
+
+_LANE_FLOAT_FIELDS: tuple[str, ...] = (
+    "local_budget_usd",
+    "local_budget_usd_per_profile",
+    "monthly_vcpu_hrs_cap",
+    "monthly_gib_hrs_cap",
+    "docker_reserve_vcpu_hrs",
+    "monthly_core_hrs_cap",
+    "local_budget_credits",
+    "credit_limit",
+    "credit_reserve",
+    "credits_per_hour",
+    "min_runway_min",
+    "spillover_max_load",
+    "min_free_ram_gib",
+)
+
+
+def _validate_lane_numeric_fields(body: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
+    """Validate all core integer and provider float fields in a lane POST/PATCH payload."""
+    src = body.get("config") if (not partial and isinstance(body.get("config"), dict)) else body
+    validated: dict[str, Any] = {}
+    for field, lo, hi in _LANE_INT_FIELDS:
+        if field in src:
+            validated[field] = _parse_int(src[field], None, min_val=lo, max_val=hi, field_name=field)
+    for field in _LANE_FLOAT_FIELDS:
+        if field in src:
+            validated[field] = _parse_nonneg_float(src[field], None, field_name=field)
+    creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else None
+    if creds is not None and "port" in creds and creds["port"] not in (None, ""):
+        validated["port"] = _parse_int(creds["port"], None, min_val=1, max_val=65535, field_name="port")
+    return validated
+
+
+def _redact_diagnostics(report: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `diagnostics.collect_diagnostics()` with secret-bearing strings redacted."""
+    out = dict(report)
+    out["warnings"] = [redact(str(w), max_len=300) for w in (report.get("warnings") or [])]
+    creds = report.get("credentials")
+    if isinstance(creds, dict):
+        creds_copy = dict(creds)
+        creds_copy["warnings"] = [redact(str(w), max_len=300) for w in (creds.get("warnings") or [])]
+        out["credentials"] = creds_copy
+    breakers: list[dict[str, Any]] = []
+    for tb in report.get("tripped_breakers") or []:
+        if isinstance(tb, dict):
+            tb_copy = dict(tb)
+            tb_copy["reason"] = redact(str(tb_copy.get("reason") or ""), max_len=300)
+            tb_copy["reset_hint"] = redact(str(tb_copy.get("reset_hint") or ""), max_len=300)
+            breakers.append(tb_copy)
+    out["tripped_breakers"] = breakers
+    lanes_out: list[dict[str, Any]] = []
+    for lane_item in report.get("lanes") or []:
+        if isinstance(lane_item, dict):
+            l_copy = dict(lane_item)
+            l_copy["ready_reason"] = redact(str(l_copy.get("ready_reason") or ""), max_len=300)
+            l_copy["config_reason"] = redact(str(l_copy.get("config_reason") or ""), max_len=300)
+            lanes_out.append(l_copy)
+    out["lanes"] = lanes_out
+    hooks_out: list[dict[str, Any]] = []
+    for h_item in report.get("hooks") or []:
+        if isinstance(h_item, dict):
+            h_copy = dict(h_item)
+            h_copy["json_error"] = redact(str(h_copy.get("json_error") or ""), max_len=300)
+            hooks_out.append(h_copy)
+    out["hooks"] = hooks_out
+    return out
 
 
 def _discover_ssh_config() -> dict[str, Any]:
@@ -672,8 +778,21 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                         "skipped": [], "reason": "cancelled by user",
                     })
                     return
-                res = self._demo.run_simulated(cmd, pin_lane=pin_lane, is_browser=is_browser, uses_docker=uses_docker, timeout_sec=timeout_sec)
-                emit({"type": "meta", "lane_id": res["lane_id"], "provider": res["provider"], "instance": res["instance"], "skipped": res["skipped"]})
+                res = self._demo.run_simulated(
+                    cmd,
+                    pin_lane=pin_lane,
+                    is_browser=is_browser,
+                    uses_docker=uses_docker,
+                    timeout_sec=timeout_sec,
+                    allow_local=allow_local_fallback,
+                )
+                emit({
+                    "type": "meta",
+                    "lane_id": None if res["provider"] == "none" else res["lane_id"],
+                    "provider": None if res["provider"] == "none" else res["provider"],
+                    "instance": None if res["provider"] == "none" else res["instance"],
+                    "skipped": res["skipped"],
+                })
                 if res["provider"] not in ("none", "local"):
                     emit({"type": "phase", "phase": "syncing", "label": "Syncing workspace delta (skipped)" if no_sync else "Syncing workspace delta..."})
                     if cancel_event.wait(0.15):
@@ -731,6 +850,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 timeout_sec=timeout_sec,
                 cwd=str(workdir),
                 pin_lane=pin_lane,
+                allow_local=allow_local_fallback,
                 non_blocking=False,
             )
             emit({
@@ -1125,26 +1245,57 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             self._send_json(collect_preflight())
             return
 
+        if path == "/api/doctor":
+            if self._demo:
+                self._send_json(self._demo.doctor_report())
+                return
+            self._send_json(_redact_diagnostics(diagnostics.collect_diagnostics()))
+            return
+
         if path == "/api/route/simulate":
             is_b = qs.get("browser", ["0"])[0] in ("1", "true", "yes")
             is_d = qs.get("docker", ["0"])[0] in ("1", "true", "yes")
+            raw_allow_local = (qs.get("allow_local", ["1"])[0] or "1").strip().lower()
+            allow_local = raw_allow_local not in ("0", "false", "no")
             cmd = (qs.get("cmd", [""])[0] or "").strip()
             if cmd:
                 det_b, det_d = router.detect_flags(cmd, is_b, is_d)
                 is_b, is_d = det_b, det_d
             try:
-                timeout_sec = max(5, min(7200, int(qs.get("timeout", ["300"])[0])))
-            except ValueError:
-                timeout_sec = 300
+                timeout_sec = _parse_int(
+                    qs.get("timeout", [None])[0],
+                    300,
+                    min_val=1,
+                    max_val=86400,
+                    field_name="timeout",
+                )
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
+                return
             pin_lane = (qs.get("lane", [""])[0] or "").strip() or None
             if self._demo:
-                res = self._demo.simulate(is_browser=is_b, uses_docker=is_d, timeout_sec=timeout_sec, pin_lane=pin_lane)
+                res = self._demo.simulate(
+                    is_browser=is_b,
+                    uses_docker=is_d,
+                    timeout_sec=timeout_sec,
+                    pin_lane=pin_lane,
+                    allow_local=allow_local,
+                )
             else:
                 lanes = config.load_config()["lanes"]
-                res = router.simulate_route(lanes, is_browser=is_b, uses_docker=is_d, timeout_sec=timeout_sec, pin_lane=pin_lane, non_blocking=True)
+                res = router.simulate_route(
+                    lanes,
+                    is_browser=is_b,
+                    uses_docker=is_d,
+                    timeout_sec=timeout_sec,
+                    pin_lane=pin_lane,
+                    allow_local=allow_local,
+                    non_blocking=True,
+                )
             res["is_browser"] = is_b
             res["uses_docker"] = is_d
             res["timeout_sec"] = timeout_sec
+            res["allow_local"] = allow_local
             self._send_json(res)
             return
 
@@ -1290,8 +1441,18 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, f"unknown provider `{provider}`")
                 return
             if self._demo:
+                try:
+                    _validate_lane_numeric_fields(body, partial=False)
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
                 time.sleep(0.25)
                 self._send_json({"ok": True, "latency_ms": 64, "message": f"Demo connection verified for {drv.meta.name}"})
+                return
+            try:
+                draft_numeric = _validate_lane_numeric_fields(body, partial=False)
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
                 return
             edit_lane_id = str(body.get("lane_id") or "").strip()
             lane = dict(drv.meta.default_lane)
@@ -1306,7 +1467,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             for k, v in lane_cfg.items():
                 if v is not None:
                     lane[k] = v
-            for list_field in ("vms", "sandboxes"):
+            lane.update(draft_numeric)
+            for list_field in ("vms", "sandboxes", "profiles"):
                 if isinstance(lane.get(list_field), str):
                     lane[list_field] = [x.strip() for x in lane[list_field].split(",") if x.strip()]
             lane["provider"] = provider
@@ -1317,8 +1479,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             merged_creds.update(clean_creds)
             for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
                 if non_sec in clean_creds:
-                    val = clean_creds[non_sec]
-                    lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
+                    if non_sec == "port" and "port" in draft_numeric:
+                        lane["port"] = draft_numeric["port"]
+                        merged_creds["port"] = draft_numeric["port"]
+                    else:
+                        lane[non_sec] = clean_creds[non_sec]
                 elif non_sec not in lane_cfg and non_sec in saved_creds and saved_creds[non_sec] not in (None, ""):
                     val = saved_creds[non_sec]
                     lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
@@ -1353,12 +1518,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 position: int | None = None
                 if "position" in body and body["position"] is not None:
                     position = _parse_int(body["position"], None, min_val=0, max_val=1000, field_name="position")
-                numeric_lane_fields: dict[str, int] = {}
-                for field, lo, hi in (("max_timeout_sec", 5, 86400), ("job_slots", 1, 64), ("browser_slots", 0, 64)):
-                    if field in lane_cfg:
-                        numeric_lane_fields[field] = _parse_int(
-                            lane_cfg[field], None, min_val=lo, max_val=hi, field_name=field
-                        )
+                numeric_lane_fields = _validate_lane_numeric_fields(body, partial=False)
             except ValueError as exc:
                 self._send_error_json(400, str(exc))
                 return
@@ -1369,9 +1529,19 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     lane[k] = v
             lane.update(numeric_lane_fields)
             lane["provider"] = provider
-            for list_field in ("vms", "sandboxes"):
+            for list_field in ("vms", "sandboxes", "profiles"):
                 if isinstance(lane.get(list_field), str):
                     lane[list_field] = [x.strip() for x in lane[list_field].split(",") if x.strip()]
+
+            creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
+            clean_creds = {k: v for k, v in creds.items() if v not in (None, "")}
+            for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
+                if non_sec in clean_creds:
+                    if non_sec == "port" and "port" in numeric_lane_fields:
+                        lane["port"] = numeric_lane_fields["port"]
+                        clean_creds["port"] = numeric_lane_fields["port"]
+                    else:
+                        lane[non_sec] = clean_creds[non_sec]
 
             if self._demo:
                 lid = safe_key(str(lane.get("id") or provider))
@@ -1390,13 +1560,6 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             if body.get("create_only") and config.get_lane(lid) is not None:
                 self._send_error_json(409, f"lane `{lid}` already exists; choose a unique ID or edit the existing lane")
                 return
-
-            creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
-            clean_creds = {k: v for k, v in creds.items() if v not in (None, "")}
-            for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
-                if non_sec in clean_creds:
-                    val = clean_creds[non_sec]
-                    lane[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
 
             saved = config.upsert_lane(lane, position=position)
             if clean_creds:
@@ -1499,6 +1662,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     is_browser=bool(body.get("browser", False)),
                     uses_docker=bool(body.get("docker", False)),
                     timeout_sec=run_timeout_sec,
+                    allow_local=bool(body.get("allow_local_fallback", True)),
                 )
                 self._invalidate_fleet_cache()
                 self._send_json(res)
@@ -1538,8 +1702,9 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 "provider": res.provider,
                 "instance": res.instance,
                 "duration_sec": res.duration_sec,
-                "stdout": redact(res.stdout, max_len=16000),
-                "stderr": redact(res.stderr, max_len=8000),
+                "skipped": list(res.skipped or []),
+                "stdout": redact(res.stdout, max_len=16000, strip=False),
+                "stderr": redact(res.stderr, max_len=8000, strip=False),
                 "reason": redact(res.reason, max_len=300),
             })
             return
@@ -1579,21 +1744,69 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
 
             if action == "pause_all":
                 if self._demo:
+                    demo_pause = self._demo.pause_all()
                     self._invalidate_fleet_cache()
-                    self._send_json({"ok": True, "message": "Paused all idle demo cloud VMs ($0 idle)"})
+                    self._send_json(demo_pause)
                     return
-                paused = []
+                paused: list[str] = []
+                skipped_busy: list[str] = []
                 for l in config.load_config()["lanes"]:
                     drv = get_driver(l["provider"])
-                    if drv and drv.meta.supports_pause and l.get("enabled", True):
-                        ok_cfg, _ = drv.is_configured(l)
-                        if not ok_cfg:
-                            continue
-                        ok_p, _ = drv.pause(l)
-                        if ok_p:
-                            paused.append(l["id"])
+                    if not (drv and drv.meta.supports_pause and l.get("enabled", True)):
+                        continue
+                    ok_cfg, _ = drv.is_configured(l)
+                    if not ok_cfg:
+                        continue
+                    insts = drv.instances(l)
+                    job_cap = int(l.get("job_slots", 2))
+                    browser_cap = int(l.get("browser_slots", 1))
+                    busy_insts: list[str] = []
+                    idle_insts: list[str] = []
+                    for inst in insts:
+                        sinfo = slots.inspect_instance_slots(
+                            l["id"],
+                            inst,
+                            job_slots=job_cap,
+                            browser_slots=browser_cap,
+                        )
+                        if sinfo.get("any_busy"):
+                            busy_insts.append(inst)
+                        else:
+                            idle_insts.append(inst)
+                    if busy_insts and not idle_insts:
+                        skipped_busy.append(l["id"])
+                        continue
+                    supports_only_idle = False
+                    try:
+                        sig = inspect.signature(drv.pause)
+                        supports_only_idle = "only_idle" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        supports_only_idle = False
+                    if busy_insts and not supports_only_idle:
+                        skipped_busy.append(l["id"])
+                        continue
+                    if supports_only_idle:
+                        ok_p, msg_p = drv.pause(l, only_idle=True)
+                    else:
+                        ok_p, msg_p = drv.pause(l)
+                    msg_low = str(msg_p or "").lower()
+                    if ok_p:
+                        paused.append(l["id"])
+                    if busy_insts or "skipped busy" in msg_low:
+                        if l["id"] not in skipped_busy:
+                            skipped_busy.append(l["id"])
+                if paused and skipped_busy:
+                    msg_pause = f"Paused {len(paused)} cloud lane(s); skipped busy: {', '.join(skipped_busy)}"
+                elif paused:
+                    msg_pause = f"Paused {len(paused)} cloud lane(s)"
+                elif skipped_busy:
+                    msg_pause = f"Skipped {len(skipped_busy)} busy cloud lane(s): {', '.join(skipped_busy)}"
+                else:
+                    msg_pause = "No active cloud lanes needed pausing"
                 self._invalidate_fleet_cache()
-                self._send_json({"ok": True, "paused": paused, "message": f"Paused {len(paused)} cloud lane(s)" if paused else "No active cloud lanes needed pausing"})
+                self._send_json({"ok": True, "paused": paused, "skipped_busy": skipped_busy, "message": msg_pause})
                 return
 
             if action == "reset_health":
@@ -1601,6 +1814,7 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                     if lane_id and not self._demo.has_lane(lane_id):
                         self._send_error_json(404, f"lane `{lane_id}` not found")
                         return
+                    self._demo.reset_health(lane_id or None)
                     self._invalidate_fleet_cache()
                     self._send_json({
                         "ok": True,
@@ -1638,7 +1852,14 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
                 return
 
+            if action not in ("test", "pause", "prune", "provision"):
+                self._send_error_json(400, f"unknown action `{action}`")
+                return
+
             if self._demo:
+                if not lane_id or not self._demo.has_lane(lane_id):
+                    self._send_error_json(404, f"lane `{lane_id}` not found")
+                    return
                 self._invalidate_fleet_cache()
                 self._send_json({"ok": True, "latency_ms": 58, "message": f"Demo `{action}` succeeded on `{lane_id}`"})
                 return
@@ -1714,17 +1935,32 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             return
         lane_id = urllib.parse.unquote(parsed.path[len("/api/lanes/") :]).strip("/")
 
-        validated_numeric: dict[str, int] = {}
         try:
-            for field, lo, hi in (("max_timeout_sec", 5, 86400), ("job_slots", 1, 64), ("browser_slots", 0, 64)):
-                if field in body:
-                    validated_numeric[field] = _parse_int(body[field], None, min_val=lo, max_val=hi, field_name=field)
+            validated_numeric = _validate_lane_numeric_fields(body, partial=True)
         except ValueError as exc:
             self._send_error_json(400, str(exc))
             return
 
         if self._demo:
-            demo_patch = {**body, **validated_numeric}
+            existing_demo = self._demo.get_lane(lane_id)
+            if not existing_demo:
+                self._send_error_json(404, f"lane `{lane_id}` not found")
+                return
+            if "provider" in body:
+                req_prov = body.get("provider")
+                if not isinstance(req_prov, str) or req_prov.strip().lower() != str(existing_demo.get("provider") or "").strip().lower():
+                    self._send_error_json(400, "cannot change lane provider; delete and recreate the lane instead")
+                    return
+            demo_patch = {k: v for k, v in body.items() if k not in ("credentials", "id", "provider")}
+            demo_patch.update(validated_numeric)
+            creds = body.get("credentials") if isinstance(body.get("credentials"), dict) else {}
+            clean_creds = {k: v for k, v in creds.items() if v not in (None, "")}
+            for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
+                if non_sec in clean_creds:
+                    if non_sec == "port" and "port" in validated_numeric:
+                        demo_patch["port"] = validated_numeric["port"]
+                    else:
+                        demo_patch[non_sec] = clean_creds[non_sec]
             updated_lane = self._demo.update_lane(lane_id, demo_patch)
             if not updated_lane:
                 self._send_error_json(404, f"lane `{lane_id}` not found")
@@ -1738,9 +1974,15 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, f"lane `{lane_id}` not found")
             return
 
-        patch = {k: v for k, v in body.items() if k not in ("credentials", "id")}
+        if "provider" in body:
+            req_prov = body.get("provider")
+            if not isinstance(req_prov, str) or req_prov.strip().lower() != str(existing.get("provider") or "").strip().lower():
+                self._send_error_json(400, "cannot change lane provider; delete and recreate the lane instead")
+                return
+
+        patch = {k: v for k, v in body.items() if k not in ("credentials", "id", "provider")}
         patch.update(validated_numeric)
-        for list_field in ("vms", "sandboxes"):
+        for list_field in ("vms", "sandboxes", "profiles"):
             if isinstance(patch.get(list_field), str):
                 patch[list_field] = [x.strip() for x in patch[list_field].split(",") if x.strip()]
 
@@ -1748,8 +1990,11 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
         clean_creds = {k: v for k, v in creds.items() if v not in (None, "")}
         for non_sec in ("host", "user", "port", "identity_file", "config_dir"):
             if non_sec in clean_creds:
-                val = clean_creds[non_sec]
-                patch[non_sec] = int(val) if non_sec == "port" and str(val).isdigit() else val
+                if non_sec == "port" and "port" in validated_numeric:
+                    patch["port"] = validated_numeric["port"]
+                    clean_creds["port"] = validated_numeric["port"]
+                else:
+                    patch[non_sec] = clean_creds[non_sec]
 
         # Keep Modal's max_slots_per_profile synced with job_slots
         if existing.get("provider") == "modal" and "job_slots" in patch:
@@ -1789,6 +2034,8 @@ class BoxlaneAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, f"lane `{lane_id}` not found")
             return
         delete_credentials(f"{existing['provider']}-{lane_id}")
+        health.reset(f"{existing['provider']}:{lane_id}")
+        health.reset_prefix(f"{existing['provider']}:{lane_id}:")
         config.delete_lane(lane_id)
         self._invalidate_fleet_cache()
         self._send_json({"ok": True, "deleted": lane_id})

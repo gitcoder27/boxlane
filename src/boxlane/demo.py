@@ -3,12 +3,72 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
+import sys
 import threading
 import time
 from typing import Any
 
 from boxlane import __version__, ledger
 from boxlane.providers import list_catalog
+
+_DEMO_INSTANCE_KEYS = frozenset({"vms", "sandboxes", "profiles", "box", "sandbox", "host", "repo"})
+
+
+def _compute_demo_instances(lane: dict[str, Any]) -> list[str]:
+    """Derive synthetic instance list for a demo lane from its provider config fields."""
+    prov = str(lane.get("provider") or "").strip().lower()
+    if prov == "local":
+        return ["host"]
+    if prov == "freestyle":
+        vms = lane.get("vms")
+        if isinstance(vms, list):
+            cleaned = [str(x).strip() for x in vms if str(x).strip()]
+            if cleaned:
+                return cleaned
+    if prov == "e2b":
+        sbs = lane.get("sandboxes")
+        if isinstance(sbs, list):
+            cleaned = [str(x).strip() for x in sbs if str(x).strip()]
+            if cleaned:
+                return cleaned
+    if prov == "modal":
+        profs = lane.get("profiles")
+        if isinstance(profs, list):
+            cleaned = [str(x).strip() for x in profs if str(x).strip()]
+            if cleaned:
+                return cleaned
+        existing = lane.get("_instances")
+        if isinstance(existing, list) and existing:
+            return [str(x) for x in existing]
+        return ["default"]
+    if prov in ("ssh", "altare"):
+        host = str(lane.get("host") or "").strip()
+        if host:
+            return [host]
+    if prov in ("instabox", "simular"):
+        box = str(lane.get("box") or "").strip()
+        if box:
+            return [box]
+    if prov == "daytona":
+        sb = str(lane.get("sandbox") or "").strip()
+        if sb:
+            return [sb]
+    if prov == "codespaces":
+        repo = str(lane.get("repo") or "").strip()
+        if repo:
+            return [repo]
+    for list_key in ("vms", "sandboxes", "profiles"):
+        vals = lane.get(list_key)
+        if isinstance(vals, list):
+            cleaned = [str(x).strip() for x in vals if str(x).strip()]
+            if cleaned:
+                return cleaned
+    for scalar_key in ("box", "host", "sandbox", "repo"):
+        val = str(lane.get(scalar_key) or "").strip()
+        if val:
+            return [val]
+    return [str(lane.get("id") or "default")]
 
 
 class DemoSandbox:
@@ -134,6 +194,7 @@ class DemoSandbox:
             },
         ]
         self.killed_demo_slots: set[str] = set()
+        self.tripped_breakers: dict[str, dict[str, Any]] = {}
         self.hooks = [
             {"id": "claude", "name": "Claude Code", "detected": True, "installed": True, "config_path": "~/.claude/settings.json"},
             {"id": "codex", "name": "Codex CLI", "detected": True, "installed": True, "config_path": "~/.codex/hooks.json"},
@@ -203,6 +264,7 @@ class DemoSandbox:
         uses_docker: bool = False,
         timeout_sec: int = 300,
         pin_lane: str | None = None,
+        allow_local: bool = True,
     ) -> dict[str, Any]:
         skipped: list[dict[str, Any]] = []
         last_reason = "no eligible lane available"
@@ -218,8 +280,24 @@ class DemoSandbox:
                 skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
                 last_reason = f"{l['id']}: {reason}"
                 continue
+            if l["provider"] == "local" and not allow_local and not pin_lane:
+                reason = "local fallback disabled"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
+                continue
             if is_browser and not l.get("supports_browser", True):
                 reason = "no browser support"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
+                continue
+            if (
+                is_browser
+                and l["provider"] != "modal"
+                and "browser_slots" in l
+                and l.get("browser_slots") is not None
+                and int(l.get("browser_slots", 1)) <= 0
+            ):
+                reason = "no browser slots configured"
                 skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
                 last_reason = f"{l['id']}: {reason}"
                 continue
@@ -233,12 +311,33 @@ class DemoSandbox:
                 skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
                 last_reason = f"{l['id']}: {reason}"
                 continue
-            insts = l.get("_instances") or [l.get("box") or l["id"]]
+            lane_bkey = f"{l['provider']}:{l['id']}"
+            lane_breaker = self.tripped_breakers.get(lane_bkey)
+            if lane_breaker:
+                reason = f"{lane_breaker.get('reason') or 'unhealthy'} (cooldown {int(lane_breaker.get('remaining_sec') or 60)}s)"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
+                continue
+            insts = l.get("_instances") or _compute_demo_instances(l)
+            healthy_inst = None
+            last_inst_reason = ""
+            for inst in insts:
+                ib = self.tripped_breakers.get(f"{lane_bkey}:{inst}")
+                if ib:
+                    last_inst_reason = f"{ib.get('reason') or 'unhealthy'} (cooldown {int(ib.get('remaining_sec') or 60)}s)"
+                    continue
+                healthy_inst = inst
+                break
+            if healthy_inst is None:
+                reason = last_inst_reason or "unhealthy"
+                skipped.append({"stage": idx, "lane_id": l["id"], "provider": l["provider"], "reason": reason})
+                last_reason = f"{l['id']}: {reason}"
+                continue
             return {
                 "selected_lane": l["id"],
                 "selected_stage": idx,
                 "provider": l["provider"],
-                "instance": insts[0],
+                "instance": healthy_inst,
                 "skipped": skipped,
                 "pinned": bool(pin_lane),
                 "reason": "",
@@ -257,13 +356,29 @@ class DemoSandbox:
         with self._lock:
             return any(l.get("id") == lane_id for l in self.lanes)
 
-    def simulate(self, *, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 300, pin_lane: str | None = None) -> dict[str, Any]:
+    def get_lane(self, lane_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            lane = next((l for l in self.lanes if l.get("id") == lane_id), None)
+            if not lane:
+                return None
+            return {k: copy.deepcopy(v) for k, v in lane.items() if not k.startswith("_")}
+
+    def simulate(
+        self,
+        *,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        timeout_sec: int = 300,
+        pin_lane: str | None = None,
+        allow_local: bool = True,
+    ) -> dict[str, Any]:
         with self._lock:
             return self._simulate_unlocked(
                 is_browser=is_browser,
                 uses_docker=uses_docker,
                 timeout_sec=timeout_sec,
                 pin_lane=pin_lane,
+                allow_local=allow_local,
             )
 
     def get_settings(self) -> dict[str, Any]:
@@ -365,6 +480,9 @@ class DemoSandbox:
         create_only: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         clean = {k: copy.deepcopy(v) for k, v in lane.items() if not k.startswith("_")}
+        for list_field in ("vms", "sandboxes", "profiles"):
+            if isinstance(clean.get(list_field), str):
+                clean[list_field] = [x.strip() for x in clean[list_field].split(",") if x.strip()]
         lid = str(clean.get("id") or "")
         with self._lock:
             existing_idx = next((i for i, x in enumerate(self.lanes) if x["id"] == lid), None)
@@ -372,33 +490,224 @@ class DemoSandbox:
                 if create_only:
                     return 409, {"ok": False, "error": f"lane `{lid}` already exists; choose a unique ID or edit the existing lane"}
                 merged = {**self.lanes[existing_idx], **clean}
+                if any(k in clean for k in _DEMO_INSTANCE_KEYS) or not merged.get("_instances"):
+                    merged["_instances"] = _compute_demo_instances(merged)
                 self.lanes[existing_idx] = merged
                 out = {k: copy.deepcopy(v) for k, v in merged.items() if not k.startswith("_")}
                 return 201, {"ok": True, "lane": out}
             if len(self.lanes) >= self.MAX_LANES:
                 return 400, {"ok": False, "error": f"demo sandbox is limited to {self.MAX_LANES} lanes"}
+            clean["_instances"] = _compute_demo_instances(clean)
             if position is not None:
                 self.lanes.insert(max(0, min(len(self.lanes), int(position))), clean)
             else:
                 loc_i = next((i for i, x in enumerate(self.lanes) if x["provider"] == "local"), len(self.lanes))
                 self.lanes.insert(loc_i, clean)
-            return 201, {"ok": True, "lane": copy.deepcopy(clean)}
+            out = {k: copy.deepcopy(v) for k, v in clean.items() if not k.startswith("_")}
+            return 201, {"ok": True, "lane": out}
 
     def update_lane(self, lane_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
             lane = next((l for l in self.lanes if l["id"] == lane_id), None)
             if not lane:
                 return None
+            instance_changed = False
             for k, v in patch.items():
-                if k not in ("credentials", "id") and not k.startswith("_"):
-                    lane[k] = copy.deepcopy(v)
+                if k in ("credentials", "id", "provider") or k.startswith("_"):
+                    continue
+                val = copy.deepcopy(v)
+                if k in ("vms", "sandboxes", "profiles") and isinstance(val, str):
+                    val = [x.strip() for x in val.split(",") if x.strip()]
+                lane[k] = val
+                if k in _DEMO_INSTANCE_KEYS:
+                    instance_changed = True
+            if instance_changed:
+                lane["_instances"] = _compute_demo_instances(lane)
             return {k: copy.deepcopy(v) for k, v in lane.items() if not k.startswith("_")}
 
     def delete_lane(self, lane_id: str) -> bool:
         with self._lock:
-            before = len(self.lanes)
+            existing = next((l for l in self.lanes if l["id"] == lane_id), None)
+            if not existing:
+                return False
             self.lanes = [l for l in self.lanes if l["id"] != lane_id]
-            return len(self.lanes) < before
+            prefix = f"{existing['provider']}:{lane_id}"
+            for k in [bk for bk in self.tripped_breakers if bk == prefix or bk.startswith(f"{prefix}:")]:
+                self.tripped_breakers.pop(k, None)
+            return True
+
+    def trip_breaker(
+        self,
+        lane_id: str,
+        reason: str,
+        *,
+        instance: str = "",
+        remaining_sec: float = 180.0,
+        fails: int = 1,
+    ) -> bool:
+        """Toggle a synthetic tripped circuit breaker inside the isolated demo sandbox."""
+        with self._lock:
+            lane = next((l for l in self.lanes if l["id"] == lane_id), None)
+            if not lane:
+                return False
+            prov = str(lane["provider"])
+            bkey = f"{prov}:{lane_id}:{instance}" if instance else f"{prov}:{lane_id}"
+            self.tripped_breakers[bkey] = {
+                "key": bkey,
+                "provider": prov,
+                "lane_id": lane_id,
+                "instance": instance,
+                "remaining_sec": round(max(1.0, float(remaining_sec)), 1),
+                "fails": max(1, int(fails)),
+                "reason": str(reason or "demo breaker tripped")[:140],
+            }
+            return True
+
+    def reset_health(self, lane_id: str | None = None) -> bool:
+        """Clear synthetic demo circuit breakers for one lane or all lanes."""
+        with self._lock:
+            if not lane_id:
+                self.tripped_breakers.clear()
+                return True
+            lane = next((l for l in self.lanes if l["id"] == lane_id), None)
+            if not lane:
+                return False
+            prefix = f"{lane['provider']}:{lane_id}"
+            for k in [bk for bk in self.tripped_breakers if bk == prefix or bk.startswith(f"{prefix}:")]:
+                self.tripped_breakers.pop(k, None)
+            return True
+
+    def pause_all(self) -> dict[str, Any]:
+        """Idle-safe demo pause_all reporting paused and skipped_busy cloud lanes."""
+        snap = self.fleet_snapshot()
+        paused: list[str] = []
+        skipped_busy: list[str] = []
+        for lc in snap["lanes"]:
+            if not (lc.get("enabled") and lc.get("supports_pause")):
+                continue
+            insts = lc.get("instances") or []
+            any_busy = any(i.get("any_busy") for i in insts)
+            any_idle = any(not i.get("any_busy") for i in insts)
+            if any_busy:
+                skipped_busy.append(lc["id"])
+            if any_idle:
+                paused.append(lc["id"])
+        if paused and skipped_busy:
+            msg = f"Paused {len(paused)} idle demo cloud lane(s); skipped busy: {', '.join(skipped_busy)} ($0 idle)"
+        elif paused:
+            msg = f"Paused {len(paused)} idle demo cloud lane(s) ($0 idle)"
+        elif skipped_busy:
+            msg = f"Skipped {len(skipped_busy)} busy demo cloud lane(s): {', '.join(skipped_busy)}"
+        else:
+            msg = "No active demo cloud lanes needed pausing"
+        return {"ok": True, "paused": paused, "skipped_busy": skipped_busy, "message": msg}
+
+    def doctor_report(self) -> dict[str, Any]:
+        """Return 100% host-isolated synthetic diagnostics matching `diagnostics.collect_diagnostics()`."""
+        snap = self.fleet_snapshot()
+        with self._lock:
+            lanes_copy = [copy.deepcopy(l) for l in self.lanes]
+            hooks_copy = [copy.deepcopy(h) for h in self.hooks]
+            breakers_copy = copy.deepcopy(self.tripped_breakers)
+
+        warnings: list[str] = []
+        cred_files = [
+            {
+                "name": f"{l['provider']}-{l['id']}.json",
+                "path": f"~/.config/boxlane/credentials/{l['provider']}-{l['id']}.json",
+                "mode": "0o600",
+                "ok": True,
+            }
+            for l in lanes_copy
+            if l.get("provider") != "local"
+        ]
+        credentials_audit = {
+            "dir": "~/.config/boxlane/credentials",
+            "exists": True,
+            "dir_mode": "0o700",
+            "dir_ok": True,
+            "files": cred_files,
+            "warnings": [],
+            "ok": True,
+        }
+
+        tripped_breakers: list[dict[str, Any]] = []
+        for bkey in sorted(breakers_copy):
+            bval = breakers_copy[bkey]
+            lid = str(bval.get("lane_id") or "")
+            rem = float(bval.get("remaining_sec") or 0.0)
+            fails = int(bval.get("fails") or 1)
+            reason = str(bval.get("reason") or "")
+            cli_hint = (
+                f"boxlane lanes reset-health {shlex.quote(lid)}"
+                if lid
+                else "boxlane lanes reset-health"
+            )
+            py_hint = f"python3 -c \"from boxlane import health; health.reset({bkey!r})\""
+            tripped_breakers.append({
+                "key": bkey,
+                "provider": str(bval.get("provider") or ""),
+                "lane_id": lid,
+                "instance": str(bval.get("instance") or ""),
+                "remaining_sec": rem,
+                "fails": fails,
+                "failures": fails,
+                "reason": reason,
+                "reset_hint": f"{cli_hint}  (or: {py_hint})",
+            })
+            warnings.append(f"Circuit breaker tripped for {bkey}: {reason} (cooldown {rem}s)")
+
+        lanes_summary = [
+            {
+                "stage": lc["stage"],
+                "id": lc["id"],
+                "provider": lc["provider"],
+                "enabled": lc["enabled"],
+                "state": lc["state"],
+                "ready_reason": lc.get("ready_reason", ""),
+                "config_reason": lc.get("config_reason", ""),
+            }
+            for lc in snap["lanes"]
+        ]
+
+        hooks_info = [
+            {
+                **h,
+                "config_exists": bool(h.get("detected")),
+                "json_valid": True,
+                "json_error": "",
+            }
+            for h in hooks_copy
+        ]
+
+        return {
+            "version": __version__,
+            "python": sys.version.split()[0],
+            "ok": len(warnings) == 0,
+            "paths": {
+                "config_file": "~/.config/boxlane/routing.json",
+                "config_exists": True,
+                "credentials_dir": "~/.config/boxlane/credentials",
+                "credentials_dir_exists": True,
+                "events_log": "~/.local/state/boxlane/events.jsonl",
+                "lock_dir": "~/.local/state/boxlane/locks",
+                "health_file": "~/.local/state/boxlane/health.json",
+            },
+            "host": snap["host"],
+            "cli_tools": {
+                tool: {"available": True, "path": f"/usr/local/bin/{tool}"}
+                for tool in ("ssh", "rsync", "git", "gh", "freestyle", "instabox", "modal")
+            },
+            "python_sdks": {
+                sdk: {"installed": True, "origin": f"/opt/boxlane-demo/lib/python/site-packages/{sdk}/__init__.py"}
+                for sdk in ("modal", "e2b", "daytona")
+            },
+            "credentials": credentials_audit,
+            "tripped_breakers": tripped_breakers,
+            "lanes": lanes_summary,
+            "hooks": hooks_info,
+            "warnings": warnings,
+        }
 
     def reorder_lanes(self, ids: list[str]) -> list[str]:
         with self._lock:
@@ -499,14 +808,18 @@ class DemoSandbox:
         with self._lock:
             for idx, l in enumerate(self.lanes, start=1):
                 meta = meta_by_kind.get(l["provider"], {})
-                insts = l.get("_instances") or [l.get("box") or l["id"]]
+                insts = l.get("_instances") or _compute_demo_instances(l)
                 j_per = int(l.get("job_slots", 2))
                 b_per = int(l.get("browser_slots", 1 if l.get("supports_browser", True) else 0))
                 lane_label = l.get("label") or meta.get("name") or l["id"]
+                lane_bkey = f"{l['provider']}:{l['id']}"
+                lane_breaker = self.tripped_breakers.get(lane_bkey)
                 inst_states = []
                 lane_jobs = []
                 j_busy_total = 0
                 b_busy_total = 0
+                tripped_inst_count = 0
+                last_breaker_reason = ""
 
                 for inst in insts:
                     jobs = []
@@ -547,6 +860,19 @@ class DemoSandbox:
                                     jb += 1
                     j_busy_total += jb
                     b_busy_total += bb
+                    ib = self.tripped_breakers.get(f"{lane_bkey}:{inst}") or lane_breaker
+                    if ib:
+                        tripped_inst_count += 1
+                        last_breaker_reason = str(ib.get("reason") or "unhealthy")
+                        inst_health = {
+                            "ok": False,
+                            "tripped": True,
+                            "remaining_sec": float(ib.get("remaining_sec") or 0.0),
+                            "fails": int(ib.get("fails") or 1),
+                            "reason": last_breaker_reason,
+                        }
+                    else:
+                        inst_health = {"ok": True, "tripped": False}
                     inst_states.append({
                         "instance": inst,
                         "browser_busy": bb,
@@ -555,9 +881,21 @@ class DemoSandbox:
                         "job_total": j_per,
                         "any_busy": (jb > 0 or bb > 0),
                         "jobs": jobs,
-                        "health": {"ok": True, "tripped": False},
+                        "health": inst_health,
                     })
-                state = "disabled" if not l.get("enabled", True) else ("busy" if (j_busy_total > 0 or b_busy_total > 0) else "ready")
+                all_tripped = bool(lane_breaker) or (bool(insts) and tripped_inst_count == len(insts))
+                if not l.get("enabled", True):
+                    state = "disabled"
+                    ready_reason = ""
+                elif all_tripped:
+                    state = "degraded"
+                    ready_reason = last_breaker_reason
+                elif j_busy_total > 0 or b_busy_total > 0:
+                    state = "busy"
+                    ready_reason = ""
+                else:
+                    state = "ready"
+                    ready_reason = ""
                 clean_cfg = {k: copy.deepcopy(v) for k, v in l.items() if not k.startswith("_")}
                 creds = {}
                 if l["provider"] == "ssh":
@@ -571,7 +909,7 @@ class DemoSandbox:
                     "label": lane_label,
                     "enabled": bool(l.get("enabled", True)),
                     "state": state,
-                    "ready_reason": "",
+                    "ready_reason": ready_reason,
                     "configured": True,
                     "config_reason": "Demo sandbox ready",
                     "specs": l.get("_specs") or meta.get("specs", ""),
@@ -793,12 +1131,27 @@ class DemoSandbox:
             "events": evs[:limit],
         }
 
-    def run_simulated(self, cmd: str, *, pin_lane: str | None = None, is_browser: bool = False, uses_docker: bool = False, timeout_sec: int = 60) -> dict[str, Any]:
+    def run_simulated(
+        self,
+        cmd: str,
+        *,
+        pin_lane: str | None = None,
+        is_browser: bool = False,
+        uses_docker: bool = False,
+        timeout_sec: int = 60,
+        allow_local: bool = True,
+    ) -> dict[str, Any]:
         det_b, det_d = ledger.detect_workload_flags(cmd, is_browser=is_browser, uses_docker=uses_docker)
         wl = ledger.classify_workload(cmd, is_browser=det_b)
         now = time.time()
         with self._lock:
-            sim = self._simulate_unlocked(is_browser=det_b, uses_docker=det_d, timeout_sec=timeout_sec, pin_lane=pin_lane)
+            sim = self._simulate_unlocked(
+                is_browser=det_b,
+                uses_docker=det_d,
+                timeout_sec=timeout_sec,
+                pin_lane=pin_lane,
+                allow_local=allow_local,
+            )
             if sim["selected_lane"] is None:
                 reason = sim.get("reason") or "no eligible lane"
                 self.events.insert(0, {
