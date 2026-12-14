@@ -414,7 +414,7 @@ class E2BProvider(ProviderDriver):
         except Exception as exc:
             return False, f"E2B template build failed: {exc}"
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
         api_key = self._api_key(lane)
         if not api_key:
             return False, "E2B_API_KEY not configured"
@@ -424,6 +424,7 @@ class E2BProvider(ProviderDriver):
             return False, "e2b SDK not installed (`pip install boxlane[e2b]`)"
         targets = {instance} if instance else set(self.instances(lane))
         paused: list[str] = []
+        skipped_busy: list[str] = []
         try:
             for item in _list_sandboxes(Sandbox, api_key):
                 meta = getattr(item, "metadata", None) or {}
@@ -433,17 +434,47 @@ class E2BProvider(ProviderDriver):
                     continue
                 if "pause" in str(getattr(item, "state", "") or "").lower():
                     continue
-                try:
-                    sbx = Sandbox.connect(sid, api_key=api_key)
-                    if hasattr(sbx, "beta_pause"):
-                        sbx.beta_pause()
-                    else:
-                        sbx.kill()
-                    paused.append(bname)
-                except Exception:
-                    continue
+                if only_idle:
+                    with slots.lifecycle_lock(f"e2b-{lane['id']}-{bname}", timeout=10.0) as locked:
+                        if not locked:
+                            if bname not in skipped_busy:
+                                skipped_busy.append(bname)
+                            continue
+                        info = slots.inspect_instance_slots(
+                            lane["id"],
+                            bname,
+                            job_slots=int(lane.get("job_slots", 2)),
+                            browser_slots=int(lane.get("browser_slots", 1)),
+                        )
+                        if info["any_busy"]:
+                            if bname not in skipped_busy:
+                                skipped_busy.append(bname)
+                            continue
+                        try:
+                            sbx = Sandbox.connect(sid, api_key=api_key)
+                            if hasattr(sbx, "beta_pause"):
+                                sbx.beta_pause()
+                            else:
+                                sbx.kill()
+                            paused.append(bname)
+                        except Exception:
+                            continue
+                else:
+                    try:
+                        sbx = Sandbox.connect(sid, api_key=api_key)
+                        if hasattr(sbx, "beta_pause"):
+                            sbx.beta_pause()
+                        else:
+                            sbx.kill()
+                        paused.append(bname)
+                    except Exception:
+                        continue
+            if paused and skipped_busy:
+                return True, f"Paused E2B sandbox(es): {', '.join(paused)} (skipped busy: {', '.join(skipped_busy)})"
             if paused:
                 return True, f"Paused E2B sandbox(es): {', '.join(paused)}"
+            if skipped_busy:
+                return False, f"Skipped busy E2B sandbox(es): {', '.join(skipped_busy)}"
             return True, "No running E2B sandboxes needed pausing (already idle)"
         except Exception as exc:
             return False, str(exc)[:200]

@@ -360,17 +360,38 @@ class SimularBoxProvider(ProviderDriver):
                     sys.stdout.write(text_out)
                     sys.stdout.flush()
 
+                pull_warn = ""
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
-                    ok_p, p_res = _mcp_call(key, "shell", {"box": box, "command": pack_cmd, "timeout_s": 120}, timeout=140)
-                    if ok_p and isinstance(p_res, dict):
-                        b64_text = "\n".join(c.get("text", "") for c in p_res.get("content", []) if isinstance(c, dict))
-                        sync.unpack_pull_base64(b64_text, req.workdir, specs)
+                    try:
+                        ok_p, p_res = _mcp_call(key, "shell", {"box": box, "command": pack_cmd, "timeout_s": 120}, timeout=140)
+                        if ok_p and isinstance(p_res, dict):
+                            b64_text = "\n".join(c.get("text", "") for c in p_res.get("content", []) if isinstance(c, dict))
+                            sync.unpack_pull_base64(b64_text, req.workdir, specs)
+                        elif not ok_p:
+                            pull_warn = f"boxlane: artifact pull failed: {p_res}"
+                            if not req.capture_output:
+                                sys.stderr.write(pull_warn + "\n")
+                                sys.stderr.flush()
+                    except Exception as pull_exc:
+                        pull_warn = f"boxlane: artifact pull failed: {pull_exc}"
+                        if not req.capture_output:
+                            sys.stderr.write(pull_warn + "\n")
+                            sys.stderr.flush()
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("simular", {"box": box, "duration_sec": dur, "est_credits": round((dur / 3600.0) * cph, 3), "rc": rc})
                 health.record(f"simular:{lane['id']}:{box}", True)
-                return RunResult(rc=rc, lane_id=lane["id"], provider="simular", instance=box, duration_sec=dur, stdout=text_out if req.capture_output else "")
+                return RunResult(
+                    rc=rc,
+                    lane_id=lane["id"],
+                    provider="simular",
+                    instance=box,
+                    duration_sec=dur,
+                    stdout=text_out if req.capture_output else "",
+                    stderr=pull_warn if req.capture_output else "",
+                    reason=pull_warn,
+                )
         except Exception as exc:
             health.record(f"simular:{lane['id']}:{box}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "simular", box, round(time.monotonic() - t0, 2), infra_error=True, reason=str(exc))
@@ -379,11 +400,25 @@ class SimularBoxProvider(ProviderDriver):
             if woke:
                 self._hibernate_if_idle(lane, box)
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
         key = self._api_key(lane)
         if not key:
             return False, "API key missing"
         box = instance or self.instances(lane)[0]
+        if only_idle:
+            with slots.lifecycle_lock(f"simular-{lane['id']}-{box}", timeout=10.0) as locked:
+                if not locked:
+                    return False, f"Skipped busy Simular Box `{box}` (lifecycle lock held)"
+                info = slots.inspect_instance_slots(
+                    lane["id"],
+                    box,
+                    job_slots=int(lane.get("job_slots", 2)),
+                    browser_slots=int(lane.get("browser_slots", 1)),
+                )
+                if info["any_busy"]:
+                    return False, f"Skipped busy Simular Box `{box}`"
+                ok, res = _mcp_call(key, "box_hibernate", {"box": box}, timeout=30)
+                return ok, f"Hibernated Simular Box `{box}`" if ok else str(res)
         ok, res = _mcp_call(key, "box_hibernate", {"box": box}, timeout=30)
         return ok, f"Hibernated Simular Box `{box}`" if ok else str(res)
 

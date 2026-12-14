@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 import uuid
 from typing import Any
@@ -267,23 +268,33 @@ class FreestyleProvider(ProviderDriver):
                         reason="command timed out",
                     )
 
+                pull_warn = ""
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=True)
-                    pp = subprocess.run(
-                        [fs, "vm", "exec", vm, "--timeout-ms", "120000", "--", "bash", "-c", pack_cmd],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=140,
-                        check=False,
-                    )
-                    if pp.returncode == 0 and pp.stdout:
-                        sync.unpack_pull_base64(pp.stdout, req.workdir, specs)
+                    try:
+                        pp = subprocess.run(
+                            [fs, "vm", "exec", vm, "--timeout-ms", "120000", "--", "bash", "-c", pack_cmd],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=140,
+                            check=False,
+                        )
+                        if pp.returncode == 0 and pp.stdout:
+                            sync.unpack_pull_base64(pp.stdout, req.workdir, specs)
+                    except Exception as pull_exc:
+                        pull_warn = f"boxlane: artifact pull failed: {pull_exc}"
+                        if not req.capture_output:
+                            sys.stderr.write(pull_warn + "\n")
+                            sys.stderr.flush()
 
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("freestyle", {"vm": vm, "duration_sec": dur, "vcpu_hrs": round((dur / 3600.0) * 4, 5), "gib_hrs": round((dur / 3600.0) * 8, 5), "rc": ep.returncode})
                 health.record(f"freestyle:{lane['id']}:{vm}", True)
+                stderr_out = ep.stderr or "" if req.capture_output else ""
+                if pull_warn and req.capture_output:
+                    stderr_out = f"{stderr_out}\n{pull_warn}" if stderr_out else pull_warn
                 return RunResult(
                     rc=int(ep.returncode),
                     lane_id=lane["id"],
@@ -291,7 +302,8 @@ class FreestyleProvider(ProviderDriver):
                     instance=vm,
                     duration_sec=dur,
                     stdout=ep.stdout or "" if req.capture_output else "",
-                    stderr=ep.stderr or "" if req.capture_output else "",
+                    stderr=stderr_out,
+                    reason=pull_warn,
                 )
         except Exception as exc:
             health.record(f"freestyle:{lane['id']}:{vm}", False, str(exc))
@@ -300,28 +312,75 @@ class FreestyleProvider(ProviderDriver):
             lease.release()
             self._pause_if_idle(lane, vm)
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
         fs = _freestyle_bin()
         if not fs:
             return False, "freestyle CLI missing"
         targets = [instance] if instance else self.instances(lane)
-        paused = []
+        paused: list[str] = []
+        skipped_busy: list[str] = []
         for vm in targets:
-            p = subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, text=True, timeout=45, check=False)
-            if p.returncode == 0:
-                paused.append(vm)
-        return bool(paused), f"Paused {', '.join(paused)}" if paused else "Failed to pause Freestyle VMs"
+            if only_idle:
+                with slots.lifecycle_lock(f"freestyle-{lane['id']}-{vm}", timeout=10.0) as locked:
+                    if not locked:
+                        skipped_busy.append(vm)
+                        continue
+                    info = slots.inspect_instance_slots(
+                        lane["id"],
+                        vm,
+                        job_slots=int(lane.get("job_slots", 2)),
+                        browser_slots=int(lane.get("browser_slots", 1)),
+                    )
+                    if info["any_busy"]:
+                        skipped_busy.append(vm)
+                        continue
+                    p = subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, text=True, timeout=45, check=False)
+                    if p.returncode == 0:
+                        paused.append(vm)
+            else:
+                p = subprocess.run([fs, "vm", "pause", vm], env=self._env(lane), capture_output=True, text=True, timeout=45, check=False)
+                if p.returncode == 0:
+                    paused.append(vm)
+        if paused and skipped_busy:
+            return True, f"Paused {', '.join(paused)} (skipped busy: {', '.join(skipped_busy)})"
+        if paused:
+            return True, f"Paused {', '.join(paused)}"
+        if skipped_busy:
+            return False, f"Skipped busy Freestyle VM(s): {', '.join(skipped_busy)}"
+        return False, "Failed to pause Freestyle VMs"
 
     def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:
         fs = _freestyle_bin()
         if not fs:
             return False, "freestyle CLI missing"
-        vm = instance or self.instances(lane)[0]
+        targets = [instance] if instance else self.instances(lane)
         cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
-        p = subprocess.run([fs, "vm", "exec", vm, "--timeout-ms", "60000", "--", "bash", "-c", cmd], env=self._env(lane), capture_output=True, text=True, timeout=75, check=False)
-        if p.returncode == 0:
-            return True, f"Pruned /srv/offload on {vm}"
-        return False, (p.stderr or f"exit {p.returncode}").strip()[:200]
+        env = self._env(lane)
+        pruned: list[str] = []
+        errors: list[str] = []
+        for vm in targets:
+            try:
+                p = subprocess.run(
+                    [fs, "vm", "exec", vm, "--timeout-ms", "60000", "--", "bash", "-c", cmd],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=75,
+                    check=False,
+                )
+                if p.returncode == 0:
+                    pruned.append(vm)
+                else:
+                    errors.append(f"{vm}: {(p.stderr or f'exit {p.returncode}').strip()[:140]}")
+            except Exception as exc:
+                errors.append(f"{vm}: {str(exc)[:140]}")
+            finally:
+                self._pause_if_idle(lane, vm)
+        if pruned and not errors:
+            return True, f"Pruned /srv/offload on {', '.join(pruned)}"
+        if pruned and errors:
+            return False, f"Pruned {', '.join(pruned)}; failed: {'; '.join(errors)}"[:200]
+        return False, ("; ".join(errors) or "prune failed")[:200]
 
     def test_connection(self, lane: dict[str, Any]) -> tuple[bool, str]:
         ok, reason = self.is_configured(lane)

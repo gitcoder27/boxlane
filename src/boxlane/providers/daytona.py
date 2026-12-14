@@ -267,15 +267,11 @@ class DaytonaProvider(ProviderDriver):
                             except Exception:
                                 pass
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
-        api_key = self._api_key(lane)
-        if not api_key:
-            return False, "DAYTONA_API_KEY missing"
+    def _stop_sandbox(self, api_key: str, sb_name: str) -> tuple[bool, str]:
         try:
             from daytona import Daytona, DaytonaConfig  # type: ignore
             client = Daytona(DaytonaConfig(api_key=api_key))
             api = getattr(client, "v0", client)
-            sb_name = instance or self.instances(lane)[0]
             sb = next((s for s in api.list() if getattr(s, "name", None) == sb_name), None)
             if sb is None:
                 return False, f"Sandbox `{sb_name}` not found"
@@ -283,6 +279,26 @@ class DaytonaProvider(ProviderDriver):
             return True, f"Stopped Daytona sandbox `{sb_name}`"
         except Exception as exc:
             return False, str(exc)[:200]
+
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
+        api_key = self._api_key(lane)
+        if not api_key:
+            return False, "DAYTONA_API_KEY missing"
+        sb_name = instance or self.instances(lane)[0]
+        if only_idle:
+            with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=10.0) as locked:
+                if not locked:
+                    return False, f"Skipped busy Daytona sandbox `{sb_name}` (lifecycle lock held)"
+                info = slots.inspect_instance_slots(
+                    lane["id"],
+                    sb_name,
+                    job_slots=int(lane.get("job_slots", 2)),
+                    browser_slots=int(lane.get("browser_slots", 1)),
+                )
+                if info["any_busy"]:
+                    return False, f"Skipped busy Daytona sandbox `{sb_name}`"
+                return self._stop_sandbox(api_key, sb_name)
+        return self._stop_sandbox(api_key, sb_name)
 
     def provision(self, lane: dict[str, Any]) -> tuple[bool, str]:
         api_key = self._api_key(lane)
@@ -335,16 +351,26 @@ class DaytonaProvider(ProviderDriver):
                 return False, f"Sandbox `{sb_name}` not found"
             was_stopped = _state_name(sb) != "started"
             if was_stopped:
-                api.start(sb, timeout=60)
+                with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=30.0):
+                    api.start(sb, timeout=60)
             try:
                 cmd = "rm -rf /srv/offload/* && mkdir -p /srv/offload" if prune_all else "find /srv/offload -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +"
                 res = sb.process.exec(cmd, timeout=60)
             finally:
                 if was_stopped:
-                    try:
-                        api.stop(sb, timeout=45)
-                    except Exception:
-                        pass
+                    with slots.lifecycle_lock(f"daytona-{lane['id']}-{sb_name}", timeout=30.0) as locked:
+                        if locked:
+                            info = slots.inspect_instance_slots(
+                                lane["id"],
+                                sb_name,
+                                job_slots=int(lane.get("job_slots", 2)),
+                                browser_slots=int(lane.get("browser_slots", 1)),
+                            )
+                            if not info["any_busy"]:
+                                try:
+                                    api.stop(sb, timeout=45)
+                                except Exception:
+                                    pass
             if int(getattr(res, "exit_code", 0)) == 0:
                 return True, f"Pruned /srv/offload on Daytona sandbox `{sb_name}`"
             return False, str(getattr(res, "result", "") or "prune failed")[:200]

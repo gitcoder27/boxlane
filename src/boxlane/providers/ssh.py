@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -237,19 +238,29 @@ class SSHProvider(ProviderDriver):
                     )
 
                 # 3. Pull requested artifacts even on non-zero exit
+                pull_warn = ""
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=False)
-                    pp = subprocess.run(
-                        ssh_args + [target, pack_cmd],
-                        capture_output=True,
-                        timeout=120,
-                        check=False,
-                    )
-                    if pp.returncode == 0 and pp.stdout:
-                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                    try:
+                        pp = subprocess.run(
+                            ssh_args + [target, pack_cmd],
+                            capture_output=True,
+                            timeout=120,
+                            check=False,
+                        )
+                        if pp.returncode == 0 and pp.stdout:
+                            sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                    except Exception as pull_exc:
+                        pull_warn = f"boxlane: artifact pull failed: {pull_exc}"
+                        if not req.capture_output:
+                            sys.stderr.write(pull_warn + "\n")
+                            sys.stderr.flush()
 
                 health.record(f"{kind}:{lane['id']}", True)
+                stderr_out = (ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else ""
+                if pull_warn and req.capture_output:
+                    stderr_out = f"{stderr_out}\n{pull_warn}" if stderr_out else pull_warn
                 return RunResult(
                     rc=int(ep.returncode),
                     lane_id=lane["id"],
@@ -257,7 +268,8 @@ class SSHProvider(ProviderDriver):
                     instance=inst,
                     duration_sec=round(time.monotonic() - t0, 2),
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
-                    stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
+                    stderr=stderr_out,
+                    reason=pull_warn,
                 )
         except Exception as exc:
             health.record(f"{kind}:{lane['id']}", False, str(exc))

@@ -139,7 +139,7 @@ class ProviderDriver:
         ok, reason = self.is_configured(lane)
         return ok, reason
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
         return False, f"{self.meta.name} does not support manual pause/hibernate"
 
     def prune(self, lane: dict[str, Any], *, prune_all: bool = False, instance: str | None = None) -> tuple[bool, str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -239,21 +240,31 @@ class CodespacesProvider(ProviderDriver):
                         reason="command timed out",
                     )
 
+                pull_warn = ""
                 specs = sync.parse_pull_specs(req.pull_specs)
                 if specs:
                     pack_cmd = sync.build_pull_pack_cmd(remote_dir, specs, base64_output=False)
-                    pp = subprocess.run(
-                        [gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-c", pack_cmd],
-                        env=env,
-                        capture_output=True,
-                        timeout=140,
-                        check=False,
-                    )
-                    if pp.returncode == 0 and pp.stdout:
-                        sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                    try:
+                        pp = subprocess.run(
+                            [gh, "cs", "ssh", "-c", cs_name, "--", "bash", "-c", pack_cmd],
+                            env=env,
+                            capture_output=True,
+                            timeout=140,
+                            check=False,
+                        )
+                        if pp.returncode == 0 and pp.stdout:
+                            sync.unpack_pull_tar(pp.stdout, req.workdir, specs)
+                    except Exception as pull_exc:
+                        pull_warn = f"boxlane: artifact pull failed: {pull_exc}"
+                        if not req.capture_output:
+                            sys.stderr.write(pull_warn + "\n")
+                            sys.stderr.flush()
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("codespaces", {"codespace": cs_name, "duration_sec": dur, "core_hrs": round((dur / 3600.0) * cores, 5), "rc": ep.returncode})
                 health.record(f"codespaces:{lane['id']}", True)
+                stderr_out = (ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else ""
+                if pull_warn and req.capture_output:
+                    stderr_out = f"{stderr_out}\n{pull_warn}" if stderr_out else pull_warn
                 return RunResult(
                     rc=int(ep.returncode),
                     lane_id=lane["id"],
@@ -261,17 +272,39 @@ class CodespacesProvider(ProviderDriver):
                     instance=cs_name,
                     duration_sec=dur,
                     stdout=(ep.stdout or b"").decode("utf-8", errors="replace") if req.capture_output else "",
-                    stderr=(ep.stderr or b"").decode("utf-8", errors="replace") if req.capture_output else "",
+                    stderr=stderr_out,
+                    reason=pull_warn,
                 )
         except Exception as exc:
             health.record(f"codespaces:{lane['id']}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "codespaces", cs_name or inst, round(time.monotonic() - t0, 2), infra_error=True, stderr=str(exc), reason=str(exc))
 
-    def pause(self, lane: dict[str, Any], *, instance: str | None = None) -> tuple[bool, str]:
+    def pause(self, lane: dict[str, Any], *, instance: str | None = None, only_idle: bool = False) -> tuple[bool, str]:
         gh = _gh_bin()
         if not gh:
             return False, "gh CLI missing"
         repo = str(lane.get("repo") or "").strip()
+        if only_idle:
+            with slots.lifecycle_lock(f"codespaces-{lane['id']}", timeout=10.0) as locked:
+                if not locked:
+                    return False, f"Skipped busy Codespace `{repo or lane['id']}` (lifecycle lock held)"
+                targets = list(dict.fromkeys(([instance] if instance else []) + self.instances(lane)))
+                busy_insts: list[str] = []
+                for inst in targets:
+                    info = slots.inspect_instance_slots(
+                        lane["id"],
+                        inst,
+                        job_slots=int(lane.get("job_slots", 2)),
+                        browser_slots=int(lane.get("browser_slots", 1)),
+                    )
+                    if info["any_busy"]:
+                        busy_insts.append(inst)
+                if busy_insts:
+                    return False, f"Skipped busy Codespace(s): {', '.join(busy_insts)}"
+                p = subprocess.run([gh, "cs", "delete", "--repo", repo, "--force"], env=self._env(lane), capture_output=True, text=True, timeout=60, check=False)
+                if p.returncode == 0:
+                    return True, f"Deleted idle Codespace(s) for {repo} ($0 compute & $0 storage)"
+                return False, (p.stderr or f"exit {p.returncode}").strip()[:200]
         p = subprocess.run([gh, "cs", "delete", "--repo", repo, "--force"], env=self._env(lane), capture_output=True, text=True, timeout=60, check=False)
         if p.returncode == 0:
             return True, f"Deleted idle Codespace(s) for {repo} ($0 compute & $0 storage)"

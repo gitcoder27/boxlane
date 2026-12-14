@@ -135,7 +135,11 @@ def run_job(tar_bytes: bytes, slug: str, script: str, pull_specs: list[str] | No
                         added += 1
             if added:
                 artifacts = buf.getvalue()
-        cache_vol.commit()
+        if rc != 124:
+            try:
+                cache_vol.commit()
+            except Exception:
+                pass
         yield ("done", {{"rc": int(rc), "artifacts": artifacts}})
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -276,7 +280,12 @@ class ModalProvider(ProviderDriver):
 
         cap_per = float(lane.get("local_budget_usd_per_profile", 25.0))
         max_slots = self._max_slots(lane)
+        last_health_reason = ""
         for prof in self.instances(lane):
+            p_ok, p_reason = health.check(f"modal:{lane['id']}:{prof}")
+            if not p_ok:
+                last_health_reason = p_reason
+                continue
             used, _ = ledger.sum_usage("modal", "est_usd", monthly=True, filter_key="profile", filter_val=prof)
             if used >= cap_per:
                 continue
@@ -284,7 +293,7 @@ class ModalProvider(ProviderDriver):
             if info["job_busy"] < max_slots:
                 return True, "ready", prof
         bud = self.budget_status(lane)
-        return False, bud.get("reason") or "all Modal slots busy", None
+        return False, bud.get("reason") or last_health_reason or "all Modal slots busy", None
 
     def _modal_env(self, lane: dict[str, Any], profile: str) -> dict[str, str]:
         env = os.environ.copy()
@@ -379,6 +388,7 @@ class ModalProvider(ProviderDriver):
         timeout = min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 840)))
 
         stdout_chunks: list[str] = []
+        pull_warnings: list[str] = []
 
         def _stream_fn(fn_obj: Any) -> int:
             rc_val = 1
@@ -395,20 +405,31 @@ class ModalProvider(ProviderDriver):
                     rc_val = int(payload.get("rc", 1))
                     artifacts = payload.get("artifacts")
             if artifacts and req.pull_specs:
-                sync.unpack_pull_tar(artifacts, req.workdir, sync.parse_pull_specs(req.pull_specs))
+                try:
+                    sync.unpack_pull_tar(artifacts, req.workdir, sync.parse_pull_specs(req.pull_specs))
+                except Exception as pull_exc:
+                    warn_msg = f"boxlane: artifact pull failed: {pull_exc}"
+                    pull_warnings.append(warn_msg)
+                    if not req.capture_output:
+                        sys.stderr.write(warn_msg + "\n")
+                        sys.stderr.flush()
             return rc_val
 
         try:
             with lease:
                 client_cls = getattr(modal, "Client", None)
                 client = self._build_modal_client(client_cls, lane, prof) if client_cls is not None else None
+                fn = None
+                hydrated = False
                 if client is not None:
                     fn = modal.Function.from_name(app_name, "run_job")
                     if hasattr(fn, "hydrate"):
                         try:
                             fn.hydrate(client=client)
+                            hydrated = True
                         except TypeError:
-                            pass
+                            hydrated = False
+                if hydrated and fn is not None:
                     rc = _stream_fn(fn)
                 else:
                     with _MODAL_ENV_LOCK:
@@ -422,7 +443,8 @@ class ModalProvider(ProviderDriver):
                 dur = round(time.monotonic() - t0, 2)
                 ledger.record_usage("modal", {"profile": prof, "duration_sec": dur, "est_usd": round(dur * EST_USD_PER_SEC, 5), "rc": rc})
                 if rc != 124:
-                    health.record(f"modal:{lane['id']}", True)
+                    health.record(f"modal:{lane['id']}:{prof}", True)
+                pull_warn = "\n".join(pull_warnings)
                 return RunResult(
                     rc=rc,
                     lane_id=lane["id"],
@@ -430,7 +452,8 @@ class ModalProvider(ProviderDriver):
                     instance=prof,
                     duration_sec=dur,
                     stdout="".join(stdout_chunks) if req.capture_output else "",
-                    reason="command timed out" if rc == 124 else "",
+                    stderr=pull_warn if req.capture_output else "",
+                    reason="command timed out" if rc == 124 else pull_warn,
                 )
         except Exception as exc:
             dur = round(time.monotonic() - t0, 2)
@@ -445,7 +468,7 @@ class ModalProvider(ProviderDriver):
                     stdout="".join(stdout_chunks) if req.capture_output else "",
                     reason="command timed out",
                 )
-            health.record(f"modal:{lane['id']}", False, str(exc))
+            health.record(f"modal:{lane['id']}:{prof}", False, str(exc))
             return RunResult(EXIT_INFRA_UNAVAILABLE, lane["id"], "modal", prof, dur, infra_error=True, stderr=str(exc), reason=str(exc))
 
     def provision(self, lane: dict[str, Any]) -> tuple[bool, str]:

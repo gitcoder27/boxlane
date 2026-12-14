@@ -139,6 +139,8 @@ class LocalProvider(ProviderDriver):
         prefix = bl_platform.low_priority_prefix(nice_level=nice_level, idle_io=True)
         argv = prefix + ["bash", "-lc", req.cmd]
 
+        timeout = max(1, min(int(req.timeout_sec), int(lane.get("max_timeout_sec", 900))))
+
         try:
             with lease:
                 proc = subprocess.Popen(
@@ -151,19 +153,28 @@ class LocalProvider(ProviderDriver):
                     start_new_session=True,
                 )
                 try:
-                    out, err = proc.communicate(timeout=max(5, int(req.timeout_sec)))
+                    out, err = proc.communicate(timeout=timeout)
                     rc = int(proc.returncode or 0)
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
                     except OSError:
                         pass
-                    time.sleep(1.0)
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    out, err = proc.communicate()
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    try:
+                        out, err = proc.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        out, err = proc.communicate()
                     rc = 124
             return RunResult(
                 rc=rc,
@@ -173,6 +184,7 @@ class LocalProvider(ProviderDriver):
                 duration_sec=round(time.monotonic() - t0, 2),
                 stdout=out or "",
                 stderr=err or "",
+                reason="command timed out" if rc == 124 else "",
             )
         except Exception as exc:
             return RunResult(
