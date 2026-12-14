@@ -21,7 +21,10 @@ URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@")
 KEY_PREFIX_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{12,}|e2b_[A-Za-z0-9_-]{12,}|dtn_[A-Za-z0-9_-]{12,}|"
     r"sbx_[A-Za-z0-9_-]{12,}|fs_[A-Za-z0-9_-]{12,}|ib_[A-Za-z0-9_-]{12,}|"
-    r"ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{16,}|"
+    r"ghu_[A-Za-z0-9]{16,}|ghr_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9_-]{12,}|pypi-[A-Za-z0-9_-]{12,}|"
+    r"AKIA[0-9A-Z]{16}|"
     r"ak-[A-Za-z0-9_-]{12,}|as-[A-Za-z0-9_-]{12,})\b"
 )
 

@@ -7,6 +7,9 @@ localhost/DB commands, and destructive ops untouched (or safely local-slot gated
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -14,10 +17,11 @@ import re
 import shlex
 import sys
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 from boxlane import config, ledger, platform as bl_platform
-from boxlane.paths import home_dir
+from boxlane.paths import ensure_dirs, home_dir, lock_dir
+from boxlane.security import safe_key
 
 ALREADY_ROUTED_RE = re.compile(
     r"\b(boxlane|instabox-run|ib-run|freestyle-run|fs-run|modal-run|md-run|daytona-run|dt-run|"
@@ -112,7 +116,15 @@ MUST_STAY_LOCAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+NO_OFFLOAD_ENV_VARS = ("BOXLANE_NO_OFFLOAD", "VPS_RESOURCE_GATE_NO_OFFLOAD", "BOXLANE_LOCAL_ONLY")
 NO_OFFLOAD_INLINE_RE = re.compile(r"\b(?:BOXLANE_NO_OFFLOAD|VPS_RESOURCE_GATE_NO_OFFLOAD|BOXLANE_LOCAL_ONLY)=1\b")
+
+
+def _env_no_offload() -> str | None:
+    for var in NO_OFFLOAD_ENV_VARS:
+        if os.environ.get(var) == "1":
+            return var
+    return None
 LEADING_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+")
 BROWSER_OFFLOAD_VERB_RE = re.compile(r"\b(?:playwright\s+test|test:e2e|test:browser|e2e)\b", re.IGNORECASE)
 LOCAL_REDIRECT_RE = re.compile(r"(?:^|[^0-9])>>?\s*(?!/dev/null\b)(?!&\d)")
@@ -250,7 +262,7 @@ def _analyze_segments(body: str) -> tuple[list[str], bool, bool]:
 
 
 def _can_offload_test(body: str, cd_target: str | None, segs: list[str], raw_cmd: str) -> bool:
-    if os.environ.get("BOXLANE_NO_OFFLOAD") == "1" or NO_OFFLOAD_INLINE_RE.search(raw_cmd):
+    if _env_no_offload() or NO_OFFLOAD_INLINE_RE.search(raw_cmd):
         return False
     if cd_target and cd_target.strip("'\"").startswith("/tmp"):
         return False
@@ -265,7 +277,7 @@ def _can_offload_test(body: str, cd_target: str | None, segs: list[str], raw_cmd
 
 
 def _can_offload_browser(body: str, cd_target: str | None, segs: list[str], raw_cmd: str) -> bool:
-    if os.environ.get("BOXLANE_NO_OFFLOAD") == "1" or NO_OFFLOAD_INLINE_RE.search(raw_cmd):
+    if _env_no_offload() or NO_OFFLOAD_INLINE_RE.search(raw_cmd):
         return False
     if cd_target and cd_target.strip("'\"").startswith("/tmp"):
         return False
@@ -427,7 +439,7 @@ def explain_rewrite(
         }
 
     offload_pat = _matches_any_pattern(core, custom_offload)
-    no_offload = os.environ.get("BOXLANE_NO_OFFLOAD") == "1" or bool(NO_OFFLOAD_INLINE_RE.search(stripped))
+    no_offload = bool(_env_no_offload()) or bool(NO_OFFLOAD_INLINE_RE.search(stripped))
     if offload_pat and not no_offload:
         steps.append(f"Matched custom always-offload rule: {offload_pat}")
         flags = (" --browser" if matched_browser else "") + (" --docker" if uses_docker else "")
@@ -661,53 +673,81 @@ def detect_harnesses(base_home: pathlib.Path | None = None) -> list[dict[str, An
     return out
 
 
+@contextlib.contextmanager
+def _hook_lock(cfg_path: pathlib.Path) -> Iterator[None]:
+    """Exclusive flock serializing read-modify-write on an agent harness hook config file."""
+    ensure_dirs()
+    ld = lock_dir()
+    ld.mkdir(parents=True, exist_ok=True)
+    resolved = str(cfg_path.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+    key_part = safe_key(resolved)
+    if len(key_part) > 80:
+        key_part = key_part[-80:]
+    lpath = ld / f"hook-{key_part}-{digest}.lock"
+    fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def install_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tuple[bool, str]:
     target = next((t for t in _harness_targets(base_home) if t["id"] == harness_id), None)
     if target is None:
         return False, f"Unknown harness `{harness_id}`"
     cfg_path: pathlib.Path = target["config_path"]
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = f"{boxlane_gate_bin()} --harness {target['schema']}"
 
-    data: dict[str, Any] = {}
-    if cfg_path.is_file():
+    with _hook_lock(cfg_path):
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        data: dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception:
+                return False, f"Existing config at {cfg_path} is not valid JSON"
+            if not isinstance(loaded, dict):
+                return False, f"Existing config at {cfg_path} must be a JSON object"
+            data = loaded
+
+        if "hooks" not in data:
+            data["hooks"] = {}
+        hooks = data["hooks"]
+        if not isinstance(hooks, dict):
+            return False, f"Existing config at {cfg_path} has non-object `hooks` field"
+
+        hook_key = "preToolUse" if target["schema"] == "antigravity" else "PreToolUse"
+        if hook_key not in hooks:
+            hooks[hook_key] = []
+        pre = hooks[hook_key]
+        if not isinstance(pre, list):
+            return False, f"Existing config at {cfg_path} has non-list `hooks.{hook_key}` field"
+
+        if not any(_is_boxlane_hook_entry(e) for e in pre):
+            if target["schema"] == "antigravity":
+                pre.append({"matcher": "run_command", "command": cmd})
+            else:
+                pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]})
+
+        tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, cfg_path)
         except Exception:
-            return False, f"Existing config at {cfg_path} is not valid JSON"
-        if not isinstance(loaded, dict):
-            return False, f"Existing config at {cfg_path} must be a JSON object"
-        data = loaded
-
-    if "hooks" not in data:
-        data["hooks"] = {}
-    hooks = data["hooks"]
-    if not isinstance(hooks, dict):
-        return False, f"Existing config at {cfg_path} has non-object `hooks` field"
-
-    hook_key = "preToolUse" if target["schema"] == "antigravity" else "PreToolUse"
-    if hook_key not in hooks:
-        hooks[hook_key] = []
-    pre = hooks[hook_key]
-    if not isinstance(pre, list):
-        return False, f"Existing config at {cfg_path} has non-list `hooks.{hook_key}` field"
-
-    if not any(_is_boxlane_hook_entry(e) for e in pre):
-        if target["schema"] == "antigravity":
-            pre.append({"matcher": "run_command", "command": cmd})
-        else:
-            pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]})
-
-    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return True, f"Installed Boxlane PreToolUse hook for {target['name']} at {cfg_path}"
 
 
@@ -716,33 +756,35 @@ def uninstall_hook(harness_id: str, base_home: pathlib.Path | None = None) -> tu
     if target is None:
         return False, f"Unknown harness `{harness_id}`"
     cfg_path: pathlib.Path = target["config_path"]
-    if not cfg_path.is_file():
-        return True, f"No hook file found for {target['name']}"
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False, f"Cannot parse {cfg_path}"
-    if not isinstance(data, dict):
-        return False, f"Existing config at {cfg_path} must be a JSON object"
-    if "hooks" in data:
-        hooks = data["hooks"]
-        if not isinstance(hooks, dict):
-            return False, f"Existing config at {cfg_path} has non-object `hooks` field"
-        for key in ("PreToolUse", "preToolUse"):
-            if key in hooks:
-                if not isinstance(hooks[key], list):
-                    return False, f"Existing config at {cfg_path} has non-list `hooks.{key}` field"
-                hooks[key] = [e for e in hooks[key] if not _is_boxlane_hook_entry(e)]
-    tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg_path)
-    except Exception:
+
+    with _hook_lock(cfg_path):
+        if not cfg_path.is_file():
+            return True, f"No hook file found for {target['name']}"
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False, f"Cannot parse {cfg_path}"
+        if not isinstance(data, dict):
+            return False, f"Existing config at {cfg_path} must be a JSON object"
+        if "hooks" in data:
+            hooks = data["hooks"]
+            if not isinstance(hooks, dict):
+                return False, f"Existing config at {cfg_path} has non-object `hooks` field"
+            for key in ("PreToolUse", "preToolUse"):
+                if key in hooks:
+                    if not isinstance(hooks[key], list):
+                        return False, f"Existing config at {cfg_path} has non-list `hooks.{key}` field"
+                    hooks[key] = [e for e in hooks[key] if not _is_boxlane_hook_entry(e)]
+        tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, cfg_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return True, f"Removed Boxlane hook from {target['name']}"
 
 

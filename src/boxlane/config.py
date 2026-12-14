@@ -257,15 +257,42 @@ def next_lane_id(base: str) -> str:
     return f"{clean}-{idx}"
 
 
+_SENSITIVE_KEY_SUBSTRINGS = ("key", "token", "secret", "pass", "credential")
+_BENIGN_EXPORT_KEYS = frozenset({
+    "auth_fields",
+    "has_credentials",
+    "credential_fields",
+    "credentials_dir",
+    "credentials_dir_exists",
+})
+
+
+def _is_sensitive_export_key(key: str) -> bool:
+    low = str(key).lower()
+    if low in _BENIGN_EXPORT_KEYS:
+        return False
+    return any(tok in low for tok in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _scrub_export_value(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _scrub_export_value(v)
+            for k, v in obj.items()
+            if not _is_sensitive_export_key(str(k))
+        }
+    if isinstance(obj, list):
+        return [_scrub_export_value(item) for item in obj]
+    return obj
+
+
 def sanitized_export() -> dict[str, Any]:
-    """Return a shareable copy of routing.json with any host/credential secrets stripped."""
+    """Return a shareable copy of routing.json with any host/credential secrets recursively stripped."""
     cfg = load_config()
-    secret_keys = {"api_key", "token", "token_id", "token_secret", "github_token", "password", "secret"}
-    clean_lanes = []
-    for lane in cfg["lanes"]:
-        clean_lanes.append({k: v for k, v in lane.items() if k.lower() not in secret_keys})
+    clean_lanes = [_scrub_export_value(lane) for lane in cfg["lanes"]]
+    clean_settings = _scrub_export_value(dict(cfg.get("settings") or {}))
     return {
         "version": cfg.get("version", 1),
-        "settings": dict(cfg.get("settings") or {}),
+        "settings": clean_settings,
         "lanes": clean_lanes,
     }
