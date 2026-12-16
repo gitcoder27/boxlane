@@ -5350,6 +5350,27 @@ body.is-readonly .switch-label:has(.switch-input:disabled) {
   }
 }
 
+/* Keep the six desktop tabs and the tool buttons in separate rows at
+   tablet widths rather than widening the document or hiding controls. */
+@media (min-width: 721px) and (max-width: 1080px) {
+  .topbar-inner {
+    display: grid;
+    grid-template-columns: min-content minmax(0, 1fr);
+    gap: 7px 12px;
+  }
+  .nav-tabs {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    min-width: 0;
+    justify-self: start;
+  }
+  .topbar-right {
+    grid-row: 1;
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+
 @media (max-width: 720px) {
   .app-shell {
     padding: 12px 14px 86px;
@@ -5488,5 +5509,19 @@ body.is-readonly .switch-label:has(.switch-input:disabled) {
   .conduit-live-stream,
   .lane-energy-bar {
     display: none;
+  }
+}
+
+/* Keep intrinsically wide provider and hook controls inside mobile panels. */
+@media (max-width: 720px) {
+  .catalog-grid, .hooks-grid, .starter-stacks, .rules-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .hook-foot-actions, .cat-meta-right {
+    flex-wrap: wrap;
+  }
+  .catalog-toolbar-right .segmented {
+    max-width: 100%;
+    overflow-x: auto;
   }
 }

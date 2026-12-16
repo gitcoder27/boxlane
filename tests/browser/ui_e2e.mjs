@@ -174,7 +174,7 @@ try {
   });
 
   // 1. Cold start: verify h1, onboarding card, keyboard-focusable lane cards, WAI-ARIA tabs
-  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}#topology`, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => document.fonts.ready);
   await page.waitForSelector(".lane-card");
   assert.equal(await page.locator(".lane-card").count(), 1);
@@ -501,7 +501,7 @@ try {
       document.dispatchEvent(new Event("visibilitychange"));
     };
   });
-  await sseTestPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await sseTestPage.goto(`${baseUrl}#topology`, { waitUntil: "domcontentloaded" });
   await sseTestPage.waitForSelector(".lane-card");
   await sseTestPage.waitForTimeout(250);
   const countBeforeWake = sseReqCount;
@@ -516,7 +516,7 @@ try {
   const authTestPage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const authPageErrors = [];
   authTestPage.on("pageerror", (e) => authPageErrors.push(`pageerror: ${e.message}`));
-  await authTestPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await authTestPage.goto(`${baseUrl}#topology`, { waitUntil: "domcontentloaded" });
   await authTestPage.waitForSelector(".lane-card");
   await authTestPage.click('button[data-tab="playground"]');
   await authTestPage.fill("#pgCmd", "echo auth-check");
@@ -565,7 +565,7 @@ try {
       body: ": ok\n\n",
     });
   });
-  await sseAuthPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await sseAuthPage.goto(`${baseUrl}#topology`, { waitUntil: "domcontentloaded" });
   await sseAuthPage.waitForSelector("#authGate:not([hidden])");
   const callsAtLock = sseAuthStreamCalls;
   await sseAuthPage.waitForTimeout(2600);
@@ -596,7 +596,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "dark");
 
   // 7. Public Demo Sandbox Showcase Screenshots (clean 6-lane public demo, desktop + light + mobile!)
-  await page.goto(demoUrl, { waitUntil: "domcontentloaded" });
+  await page.goto(`${demoUrl}#topology`, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => document.fonts.ready);
   await page.waitForSelector(".lane-card");
   await page.waitForTimeout(320);
@@ -697,7 +697,7 @@ try {
   roPage.on("console", (msg) => {
     if (msg.type() === "error") roErrors.push(`console.error: ${msg.text()}`);
   });
-  await roPage.goto(readOnlyUrl, { waitUntil: "domcontentloaded" });
+  await roPage.goto(`${readOnlyUrl}#topology`, { waitUntil: "domcontentloaded" });
   await roPage.waitForSelector(".lane-card");
   assert.equal(await roPage.locator("#readOnlyBanner").isVisible(), true, "#readOnlyBanner must be visible in --read-only mode");
   assert.equal(await roPage.evaluate(() => document.body.classList.contains("is-readonly")), true, "body must have .is-readonly class");
@@ -728,7 +728,7 @@ try {
   authPage.on("console", (msg) => {
     if (msg.type() === "error") authErrors.push(`console.error: ${msg.text()}`);
   });
-  await authPage.goto(authUrl, { waitUntil: "domcontentloaded" });
+  await authPage.goto(`${authUrl}#topology`, { waitUntil: "domcontentloaded" });
   await authPage.waitForSelector("#authGate:not([hidden])");
   assert.equal(await authPage.locator("#appShell").isHidden(), true, "#appShell must be hidden before auth");
   assert.equal(await authPage.locator("#btnAuthLogout").isHidden(), true, "#btnAuthLogout must be hidden before auth");

@@ -9,6 +9,7 @@
   <link rel="preload" href="/static/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/static/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/runway.css">
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -83,7 +84,7 @@
   <div class="app-shell" id="appShell">
     <header class="topbar">
       <div class="topbar-inner">
-        <a href="#topology" class="brand" id="brandHome" aria-label="Boxlane Home">
+        <a href="#dispatch" class="brand" id="brandHome" aria-label="Boxlane Home">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none">
               <rect x="2.75" y="3.75" width="6.5" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
@@ -101,7 +102,8 @@
 
         <nav class="nav-tabs" id="navTabs" role="tablist" aria-label="Control plane sections">
           <span class="nav-indicator" id="navIndicator" aria-hidden="true"></span>
-          <button class="tab active" id="nav-topology" data-tab="topology" role="tab" aria-selected="true" aria-controls="tab-topology">
+          <button class="tab active" id="nav-dispatch" data-tab="dispatch" role="tab" aria-selected="true" aria-controls="tab-dispatch">Dispatch</button>
+          <button class="tab" id="nav-topology" data-tab="topology" role="tab" aria-selected="false" aria-controls="tab-topology">
             <span>Topology</span>
             <span class="tab-count" id="pillLanes">0</span>
           </button>
@@ -161,8 +163,58 @@
     </header>
 
     <main class="content" id="mainContent">
+      <section class="panel active" id="tab-dispatch" role="tabpanel" aria-labelledby="nav-dispatch">
+        <div class="rw-summary">
+          <h1>Dispatch</h1>
+          <div class="rw-metrics" id="rwMetrics"></div>
+          <div class="rw-budget" id="rwBudget"></div>
+          <button type="button" class="rw-button rw-primary" id="rwSimButton">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><rect x="2.5" y="15" width="6" height="6" rx="1.5"/><rect x="15.5" y="3" width="6" height="6" rx="1.5"/><path d="M5.5 15V7.5a2 2 0 0 1 2-2H11M8.5 18h6a4 4 0 0 0 4-4v-1"/></svg>
+            Simulate route
+          </button>
+        </div>
+        <article class="rw-card rw-trace" aria-labelledby="rwJobTitle">
+          <div class="rw-scene" id="rwScene">
+            <div>
+              <div class="rw-jobhead">
+                <div class="rw-jobtitle"><h2 id="rwJobTitle" tabindex="-1">Loading jobs…</h2><span id="rwProject"></span></div>
+                <div class="rw-jobstatus"><span id="rwStatus"></span><span id="rwDuration"></span><button type="button" class="rw-button rw-icon" id="rwMotion" aria-label="Pause trace animation" aria-pressed="false" title="Pause trace animation"></button></div>
+              </div>
+              <div class="rw-command" id="rwCommand"></div>
+            </div>
+            <div class="rw-track" id="rwTrack" aria-hidden="true"></div>
+            <ol class="rw-phases" id="rwPhases" aria-label="Dispatch stages"></ol>
+          </div>
+          <aside class="rw-decision" aria-labelledby="rwWhy">
+            <div><h2 id="rwWhy">Routing decision</h2><p id="rwReason">Waiting for the fleet snapshot.</p></div>
+            <ul class="rw-events" id="rwEvents" aria-label="Recorded routing events"></ul>
+            <button type="button" class="rw-button" id="rwTraceButton" disabled>View trace</button>
+          </aside>
+        </article>
+        <div class="rw-lower">
+          <section class="rw-card rw-jobs" aria-labelledby="rwJobsTitle">
+            <div class="rw-head"><h2 id="rwJobsTitle">Recent jobs</h2>
+              <div class="rw-filters" aria-label="Filter recent jobs" role="group">
+                <button type="button" data-rw-filter="all" aria-pressed="true">All</button>
+                <button type="button" data-rw-filter="running" aria-pressed="false">Active</button>
+                <button type="button" data-rw-filter="finished" aria-pressed="false">Finished</button>
+              </div>
+            </div>
+            <div class="rw-cols rw-labels" aria-hidden="true"><span>Job</span><span>Agent</span><span>Lane</span><span>Status</span><span>Duration</span></div>
+            <div id="rwJobs"></div>
+            <button type="button" class="rw-more" id="rwMore" aria-expanded="false" aria-controls="rwJobs" hidden></button>
+            <button type="button" class="rw-more" id="rwHistoryButton">Open dispatch history</button>
+          </section>
+          <section class="rw-card rw-fleet" aria-labelledby="rwLanesTitle">
+            <div class="rw-head"><h2 id="rwLanesTitle">Compute lanes <span id="rwLaneCount"></span></h2><button type="button" class="rw-text-button" id="rwTopologyButton">View topology</button></div>
+            <div class="rw-lane-summary" id="rwLaneSummary"></div>
+            <div id="rwLanes"></div>
+          </section>
+        </div>
+      </section>
+
       <!-- 1. FLEET TOPOLOGY — LIVE 3-STAGE OFFLOAD FLOW -->
-      <section class="panel active" id="tab-topology" role="tabpanel" aria-labelledby="nav-topology">
+      <section class="panel" id="tab-topology" role="tabpanel" aria-labelledby="nav-topology">
         <div class="view-header topology-header">
           <div class="view-header-copy">
             <h1>Live compute router</h1>
@@ -739,7 +791,11 @@
 
   <!-- MOBILE BOTTOM NAV (visible < 720px so no tabs are clipped off-screen) -->
   <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Mobile navigation">
-    <button class="mob-nav-btn active" data-tab="topology" type="button">
+    <button class="mob-nav-btn active" data-tab="dispatch" type="button" aria-current="page">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 10h3l2.5-6 4 12 2.5-6H18"/></svg>
+      <span>Dispatch</span>
+    </button>
+    <button class="mob-nav-btn" data-tab="topology" type="button">
       <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="12" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="12" y="11" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><path d="M8 6.25h4M5.25 9v4.75H12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
       <span>Topology</span>
     </button>
@@ -818,6 +874,7 @@
   </div>
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <script src="/static/runway.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

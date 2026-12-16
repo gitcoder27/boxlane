@@ -271,7 +271,7 @@ try {
   // ------------------------------------------------------------------
   // 1. Inspector per-instance health (reason + cooldown) & scen.reason
   // ------------------------------------------------------------------
-  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}#topology`, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => document.fonts.ready);
   await page.waitForSelector('.lane-card[data-lane-id="ssh-box"]');
 
@@ -465,7 +465,7 @@ try {
   roPage.on("console", (msg) => {
     if (msg.type() === "error") roErrors.push(`console.error: ${msg.text()}`);
   });
-  await roPage.goto(roUrl, { waitUntil: "domcontentloaded" });
+  await roPage.goto(`${roUrl}#topology`, { waitUntil: "domcontentloaded" });
   await roPage.waitForSelector('.lane-card[data-lane-id="ssh-box"]');
   await roPage.click("#hostPill");
   await roPage.waitForSelector('#doctorBreakers button[data-reset-breaker-lane="ssh-box"]');
@@ -491,7 +491,7 @@ try {
   demoPage.on("console", (msg) => {
     if (msg.type() === "error") demoErrors.push(`console.error: ${msg.text()}`);
   });
-  await demoPage.goto(demoUrl, { waitUntil: "domcontentloaded" });
+  await demoPage.goto(`${demoUrl}#topology`, { waitUntil: "domcontentloaded" });
   await demoPage.waitForSelector(".lane-card");
   await demoPage.click("#hostPill");
   await demoPage.waitForSelector("#doctorWarnings");

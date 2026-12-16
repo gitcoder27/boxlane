@@ -3,13 +3,14 @@
 
   const state = {
     fleet: null,
+    dispatchFleetOffline: false,
     preflight: null,
     doctor: null,
     hooks: [],
     hookGuides: [],
     history: null,
     seenHistoryLanes: new Set(),
-    tab: "topology",
+    tab: "dispatch",
     scenario: "live",
     laneFilter: "all",
     selectedJobSlotId: null,
@@ -326,6 +327,7 @@
     const banner = $("offlineBanner");
     if (banner) banner.hidden = !isOffline;
     if (msg && $("offlineMsg")) $("offlineMsg").textContent = msg;
+    if (state.tab === "dispatch") runway.update(state.fleet, state.dispatchFleetOffline);
     if (isOffline && $("hostDot")) {
       $("hostDot").className = "status-dot dot-danger";
       $("hostText").textContent = "Disconnected";
@@ -498,24 +500,29 @@
     ind.style.opacity = "1";
   }
 
-  const VALID_TABS = new Set(["topology", "providers", "hooks", "playground", "history"]);
+  const VALID_TABS = new Set(["dispatch", "topology", "providers", "hooks", "playground", "history"]);
 
   function setTab(name, { updateHash = true } = {}) {
-    if (!VALID_TABS.has(name)) name = "topology";
+    if (!VALID_TABS.has(name)) name = "dispatch";
     state.tab = name;
+    document.body.classList.toggle("rw-dispatch", name === "dispatch");
     document.querySelectorAll(".tab").forEach((b) => {
       const isAct = b.dataset.tab === name;
       b.classList.toggle("active", isAct);
-      b.setAttribute("aria-selected", isAct ? "true" : "false");
+      b.setAttribute("aria-selected", String(isAct));
+      b.tabIndex = isAct ? 0 : -1;
     });
     document.querySelectorAll(".mob-nav-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === name);
+      if (b.dataset.tab === name) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
     if (updateHash && location.hash !== `#${name}`) {
       history.replaceState(null, "", `#${name}`);
     }
     requestAnimationFrame(updateNavIndicator);
+    if (name === "dispatch") runway.update(state.fleet, state.dispatchFleetOffline);
     if (name === "hooks") loadHooks();
     if (name === "history") loadHistory();
     if (name === "playground") updatePgRoutePreview();
@@ -528,6 +535,7 @@
       snap.catalog = state.fleet.catalog;
     }
     state.fleet = snap;
+    state.dispatchFleetOffline = false;
     if (snap.demo) $("demoBanner").hidden = false;
     if (snap.read_only !== undefined) applyModeFlags({ readOnly: snap.read_only });
     if (snap.version && $("brandVer")) $("brandVer").textContent = `v${snap.version}`;
@@ -550,6 +558,7 @@
     state.lastPgTopoSig = pgTopoSig;
 
     renderTopbar();
+    if (state.tab === "dispatch") runway.update(state.fleet, state.dispatchFleetOffline);
     renderTopology({ preserveInspectorFocus });
     renderCatalog();
     renderPlaygroundLanes();
@@ -564,6 +573,8 @@
       applyFleetSnapshot(snap, { preserveInspectorFocus: silent });
     } catch (e) {
       if (e.message !== "Authentication required") {
+        state.dispatchFleetOffline = true;
+        if (state.tab === "dispatch") runway.update(state.fleet, true);
         setOffline(true, `Unable to reach Boxlane server (${e.message}). Retrying...`);
         if (!silent) toast(`Failed to load fleet: ${e.message}`, "err");
       }
@@ -641,6 +652,8 @@
       if (state.sse !== es) return;
       es.close();
       state.sse = null;
+      state.dispatchFleetOffline = true;
+      if (state.tab === "dispatch") runway.update(state.fleet, true);
       stopSSEReconnectTimer();
       if (!$("authGate").hidden) return;
       try {
@@ -3881,6 +3894,8 @@
   // ---------- COMMAND PALETTE (Cmd/Ctrl+K) ----------
   function getPaletteCommands() {
     const cmds = [
+      { label: "Go to Dispatch", meta: "Tab", run: () => navigateFromDispatch("dispatch") },
+      { label: "Simulate a route", meta: "Preview", run: () => runway.simulation() },
       { label: "Go to Fleet Topology", meta: "Tab", run: () => setTab("topology") },
       { label: "Go to Provider Catalog", meta: "Tab", run: () => setTab("providers") },
       { label: "Go to Agent Hooks", meta: "Tab", run: () => setTab("hooks") },
@@ -3983,7 +3998,7 @@
 
   $("brandHome").onclick = (ev) => {
     ev.preventDefault();
-    setTab("topology");
+    navigateFromDispatch("dispatch");
   };
 
   $("hostPill").onclick = openDoctorDrawer;
@@ -4465,8 +4480,7 @@
 
   async function bootData() {
     const initialHash = (location.hash || "").replace(/^#/, "");
-    if (VALID_TABS.has(initialHash)) setTab(initialHash, { updateHash: false });
-    else updateNavIndicator();
+    setTab(VALID_TABS.has(initialHash) ? initialHash : "dispatch", { updateHash: false });
 
     await Promise.all([loadFleet(), loadPreflight(), loadHooks()]);
     runHookSim();
@@ -4501,5 +4515,48 @@
     bootData();
   }
 
+  function navigateFromDispatch(tab) {
+    setTab(tab);
+    const heading = $(`tab-${tab}`).querySelector("h1");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
+    window.scrollTo(0, 0);
+  }
+
+  // Reuse the existing authenticated API and drawer focus/escape behavior.
+  const runwayIcon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+  const runway = window.createRunway({
+    $, esc, providerIcon, jobIcon: harnessIcon, duration: formatDuration, api,
+    icons: {
+      terminal: runwayIcon("m3 6 6 6-6 6M12 18h8"),
+      pulse: runwayIcon("M3 12h3l3-6 4 12 3-6h5"),
+      done: runwayIcon("M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 1 1 0-19M8 12l3 3 5-6"),
+      warn: runwayIcon("M12 3 2 20h20L12 3ZM12 9v4m0 3v.25"),
+      pending: runwayIcon("M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18"),
+      clock: ICONS.clock, pause: ICONS.pause, play: ICONS.play,
+    },
+    navigate: navigateFromDispatch, openJob: openMobileJobSheet, openEvent: openHistoryDetail, openLane: openMobileInspectorSheet,
+    openDrawer(title, subtitle, html) {
+      $("detailTitle").textContent = title;
+      $("detailSub").textContent = subtitle;
+      $("detailBody").innerHTML = html;
+      lockBodyForModal($("detailModal"));
+      return $("detailBody");
+    },
+    showTopologySimulation(config) {
+      unlockBodyForModal($("detailModal"));
+      state.scenario = "custom";
+      Object.assign(state.customSim, config, { result: null });
+      $("simCustomBrowser").checked = config.browser;
+      $("simCustomDocker").checked = config.docker;
+      $("simCustomTimeout").value = String(config.timeout);
+      $("simCustomTimeoutVal").textContent = `${config.timeout / 60}m`;
+      navigateFromDispatch("topology");
+      renderTopology({ forceLanes: true });
+      refreshCustomSimulation();
+    },
+  });
   init();
 })();
