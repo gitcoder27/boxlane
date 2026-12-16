@@ -1,0 +1,194 @@
+/* Fleet Orbit shares Runway's materials. Keep the lower routing controls
+   functional in both themes without restyling other tools. */
+#tab-topology {
+  --surface-0:var(--rw-bg); --surface-1:var(--rw-card); --surface-2:var(--rw-bright);
+  --surface-3:var(--rw-hover); --line:var(--rw-line); --line-faint:var(--rw-soft);
+  --ink:var(--rw-ink); --ink-2:var(--rw-text); --ink-3:var(--rw-sub);
+}
+#routingControls, #fleetOrbit, .fo-inspector {scroll-margin-top:115px}
+#routingControls {padding-top:26px;margin-top:26px;border-top:1px solid var(--rw-line)}
+#fleetOrbit {
+  --fo-core:#222428; --fo-sky:radial-gradient(ellipse at 50% 45%,#27292d,#1c1e21 44%,#17181a 86%);
+  color:var(--rw-ink);font-size:.9rem;line-height:1.43;margin-bottom:24px;
+}
+:root[data-theme=light] #fleetOrbit {
+  --fo-core:#f3f4f6; --fo-sky:radial-gradient(ellipse at 50% 45%,#fff,#f5f6f8 60%,#eceef1);
+}
+#fleetOrbit :is(h1,h2,h3,b) {margin:0;font-weight:570;line-height:1.22;letter-spacing:-.025em}
+#fleetOrbit h1 {font-size:clamp(2rem,3vw,2.65rem);letter-spacing:-.054em}
+#fleetOrbit h2 {font-size:1.09rem}
+#fleetOrbit button {font-family:var(--sans);font-size:inherit;padding:0;background:none;border:0;border-radius:7px;cursor:pointer;color:inherit;transition:background-color .17s,color .17s,box-shadow .17s}
+#fleetOrbit button:disabled {cursor:default;opacity:.55}
+#fleetOrbit :is(button,input,[tabindex]):focus-visible {outline:2px solid var(--rw-gold);outline-offset:2px}
+#fleetOrbit .fo-icon {width:17px;height:17px;flex:none;display:block}
+#fleetOrbit button:not(:disabled):hover {background:var(--rw-hover);color:var(--rw-ink)}
+#fleetOrbit .fo-defs {position:absolute;width:0;height:0;pointer-events:none}
+.fo-header, .fo-heading, .fo-tools, .fo-search, .fo-row, .fo-modes, .fo-button,
+.fo-hint, .fo-arrow, .fo-job, .fo-identity, .fo-state, .fo-action, .fo-link,
+.fo-group, #orbitLegend, #orbitCounter, .fo-work h2, #orbitTip {display:flex;align-items:center;gap:9px;min-width:0}
+.fo-header,.fo-row {justify-content:space-between}
+.fo-header {min-height:88px;gap:16px;padding-bottom:12px}
+.fo-heading {gap:15px}
+#orbitCount {border:1px solid var(--rw-line);padding:5px 10px;border-radius:24px;font: .8125rem var(--mono);color:var(--rw-sub);white-space:nowrap}
+.fo-tools {gap:12px}
+.fo-search {color:var(--rw-sub);border:1px solid var(--rw-line);border-radius:9px;height:41px;padding:0 12px;background:var(--rw-card);width:235px}
+.fo-search:focus-within {border-color:var(--rw-gold);box-shadow:0 0 0 1px var(--rw-gold)}
+.fo-search input {width:100%;min-width:0;background:none;border:0;color:var(--rw-ink);font:inherit;padding:5px 0}
+.fo-search input::placeholder {color:var(--rw-sub)}
+#fleetOrbit .fo-search input:focus-visible {outline:none}
+.fo-search kbd {font:.75rem var(--mono);border:1px solid var(--rw-line);border-radius:4px;padding:0 5px}
+#fleetOrbit #orbitRouting {background:var(--rw-hover);min-height:41px;border:1px solid var(--rw-line);padding-inline:12px;color:var(--rw-ink)}
+#fleetOrbit #orbitRouting:hover {border-color:var(--rw-sub)}
+#orbitMessage {padding:16px;border-radius:9px;background:var(--rw-picked);color:var(--rw-gold);margin-bottom:12px}
+.fo-layout {display:grid;grid-template-columns:minmax(0,1fr) minmax(305px,27%);gap:16px}
+.fo-card {min-width:0;overflow:hidden;border:1px solid var(--rw-line);border-radius:var(--rw-radius);background:var(--rw-card)}
+.fo-board, .fo-sidebar {display:flex;min-width:0;flex-direction:column}
+.fo-sidebar {gap:16px}
+.fo-top {padding:12px 17px;min-height:64px;border-bottom:1px solid var(--rw-soft);flex-wrap:wrap}
+#orbitLegend {gap:3px;flex-wrap:wrap}
+.fo-modes {gap:4px}
+.fo-top .fo-modes {background:var(--rw-bg);border:1px solid var(--rw-soft);padding:3px;border-radius:9px}
+#fleetOrbit .fo-button, #fleetOrbit .fo-arrow {justify-content:center;gap:7px;font-weight:490;min-height:34px;padding-inline:11px;color:var(--rw-sub);line-height:1.2;font-size:.875rem}
+#fleetOrbit .fo-arrow {width:32px;min-height:32px;border:1px solid var(--rw-line);padding:0}
+#fleetOrbit .fo-button[aria-pressed=true] {background:var(--rw-hover);box-shadow:inset 0 0 0 1px var(--rw-line);color:var(--rw-ink)}
+#orbitLegend b {letter-spacing:0;color:var(--rw-ink)}
+.fo-ready {--fo-color:var(--rw-green)}
+.fo-busy {--fo-color:var(--rw-blue)}
+.fo-other {--fo-color:var(--rw-red)}
+.fo-state {color:var(--fo-color);gap:7px;font-weight:510;font-size:.875rem}
+#fleetOrbit i {display:inline-block;flex:none;width:8px;height:8px;background:var(--fo-color);border-radius:50%}
+#fleetOrbit :is(.fo-busy i,i.fo-busy) {border-radius:2px;transform:rotate(45deg)}
+#fleetOrbit .fo-other i {width:10px;height:10px;border:1.5px solid var(--fo-color);background:transparent;position:relative}
+#fleetOrbit .fo-other i:after {content:"";position:absolute;top:0;left:3px;background:var(--fo-color);width:1px;height:8px;transform:rotate(45deg)}
+#orbitStage {position:relative;display:flex;flex-direction:column;justify-content:center;isolation:isolate;flex:1;min-height:360px;background:var(--fo-sky)}
+#orbitStage:not(.fo-listing):before {content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(circle,#81858a30 .7px,transparent .8px) 0 0/16px 16px;z-index:-1;mask-image:linear-gradient(transparent,#000 17%,#000 85%,transparent)}
+#orbitGraphic {width:100%;height:auto;overflow:visible}
+#orbitGraphic [role=button] {cursor:pointer}
+/* A selected node's glow spans its neighbors. Only the touch circle
+   should receive pointer events, even on a dense ring. */
+#orbitGraphic .fo-node>:not(.fo-touch) {pointer-events:none}
+#fleetOrbit #orbitGraphic [role=button]:focus {outline:none}
+#orbitGraphic [role=button]:focus-visible .fo-touch, #orbitGraphic [role=button]:hover .fo-touch {stroke:var(--rw-ink);stroke-width:1.8}
+#orbitGraphic .fo-tag text {font-family:var(--mono)}
+#orbitGraphic .fo-small-dot {display:none}
+#orbitGraphic .fo-halo {animation:fo-halo 2.7s ease-in-out infinite;pointer-events:none}
+#orbitGraphic .fo-motion {animation:fo-path 3.4s linear infinite}
+#fleetOrbit.fo-paused #orbitGraphic :is(.fo-motion,.fo-halo) {animation-play-state:paused}
+@keyframes fo-path {to{stroke-dashoffset:-103}}
+@keyframes fo-halo {0%,100%{opacity:.52}50%{opacity:.9}}
+#orbitTip {position:absolute;pointer-events:none;background:var(--rw-bright);border:1px solid var(--rw-line);border-radius:8px;box-shadow:0 6px 18px #0003;transform:translateX(-50%);padding:8px 12px;gap:12px;max-width:min(90%,340px);font-size:.85rem;overflow-wrap:anywhere;z-index:3}
+#orbitTip .fo-state {white-space:nowrap}
+#fleetOrbit .fo-group {position:absolute;min-height:52px;text-align:left;padding:7px 9px;align-items:flex-start;color:var(--rw-text)}
+#fleetOrbit .fo-group b {font-size:1rem}
+#fleetOrbit .fo-group small {display:block;font-size:.79rem;color:var(--rw-sub);margin-top:3px}
+#fleetOrbit .fo-group .fo-icon {margin-top:2px}
+#fleetOrbit .fo-group .fo-icon:last-child {width:14px;color:var(--rw-sub)}
+#fleetOrbit .fo-group[aria-pressed=true] {color:var(--rw-gold)}
+.fo-g0,.fo-g3 {left:1.8%}
+.fo-g1,.fo-g2 {right:1.8%}
+.fo-g0,.fo-g1 {top:3%}
+.fo-g2,.fo-g3 {bottom:3%}
+#orbitGroups {display:none}
+.fo-bottom {padding:9px 18px;min-height:54px;border-top:1px solid var(--rw-soft);color:var(--rw-sub);font-size:.82rem;flex-wrap:wrap}
+#orbitCounter {flex-wrap:wrap}
+#fleetOrbit #orbitMotion {font-size:.82rem}
+.fo-sidebar .fo-card {padding:18px 20px}
+.fo-inspector {background:linear-gradient(145deg,var(--rw-bright),var(--rw-card) 70%)}
+.fo-kicker, #orbitJobCount {font-weight:490;font-size:.85rem;color:var(--rw-sub)}
+.fo-identity {gap:12px;margin:14px 0 17px;overflow-wrap:anywhere}
+.fo-identity>div {min-width:0}
+#fleetOrbit .fo-identity h2 {margin-bottom:4px;font-size:1.55rem;letter-spacing:-.045em}
+.fo-mini {width:58px;height:58px;flex:none}
+.fo-fields {border-block:1px solid var(--rw-soft);padding:13px 0;display:grid;gap:10px;margin-bottom:13px}
+.fo-fields,.fo-meter,.fo-note {color:var(--rw-sub);font-size:.875rem}
+.fo-fields b,.fo-meter b {text-align:right;overflow-wrap:anywhere;color:var(--rw-ink)}
+#fleetOrbit :is(.fo-fields,.fo-meter,.fo-job) b {font-weight:490;letter-spacing:-.01em}
+.fo-meter {margin:12px 0}
+.fo-meter>div[aria-hidden] {height:5px;border-radius:3px;background:var(--rw-line);margin-top:6px;overflow:hidden}
+.fo-meter>div[aria-hidden] span {display:block;height:100%;background:var(--rw-blue)}
+#fleetOrbit .fo-action {background:linear-gradient(#ffbd60,#ffa83e);box-shadow:inset 0 1px #ffdf9e;border:1px solid #ffc675;color:#261905;justify-content:center;font-weight:560;min-height:42px;width:100%;margin-top:10px}
+#fleetOrbit .fo-action:hover {background:#ffca79;color:#261905}
+#fleetOrbit .fo-link {color:var(--rw-gold);min-height:32px;font-size:.875rem;display:inline-flex}
+#fleetOrbit .fo-link:hover {text-decoration:underline;background:none;color:var(--rw-gold)}
+#orbitOpenLane {width:100%;justify-content:center}
+.fo-note {overflow-wrap:anywhere;margin:10px 0}
+.fo-work {flex:1}
+.fo-work .fo-icon {color:var(--rw-blue)}
+#orbitJobs {overflow:auto;max-height:225px;margin:10px -6px 0}
+#fleetOrbit .fo-job {width:100%;min-height:40px;text-align:left;gap:11px;padding:3px 7px;font-size:.875rem}
+.fo-job span, .fo-job small {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fo-job small {margin-left:auto;font-size:.81rem;color:var(--rw-sub);max-width:40%}
+.fo-job .fo-icon {color:var(--rw-sub)}
+.fo-list {overflow:auto;position:absolute;inset:0;scrollbar-color:var(--rw-line) transparent}
+#orbitStage.fo-listing {min-height:clamp(430px,42vw,615px);background:var(--rw-card)}
+#fleetOrbit .fo-target {display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,.8fr) minmax(0,.82fr) 20px;align-items:center;gap:12px;width:100%;min-height:48px;padding:9px 18px;color:var(--rw-ink);border-radius:0;text-align:left;border-bottom:1px solid var(--rw-soft)}
+.fo-target>span {overflow-wrap:anywhere;min-width:0}
+.fo-target:not(.fo-labels)>span:first-child {display:flex;align-items:center;gap:9px}
+.fo-target .fo-icon {color:var(--rw-sub)}
+#fleetOrbit .fo-target[aria-pressed=true] {background:var(--rw-picked);box-shadow:inset 3px 0 var(--rw-gold)}
+#fleetOrbit .fo-target:focus-visible,#fleetOrbit .fo-job:focus-visible {outline-offset:-3px}
+#fleetOrbit .fo-labels {position:sticky;top:0;z-index:1;background:var(--rw-bright);color:var(--rw-sub);font-size:.82rem;min-height:39px}
+.fo-target>span:nth-child(2), .fo-slots {color:var(--rw-text)}
+.fo-slots {font: .82rem var(--mono)}
+.fo-empty {text-align:center;padding:30px}
+@media(max-width:1190px) {
+  .fo-layout,.fo-sidebar {gap:12px}
+  .fo-sidebar .fo-card {padding:17px}
+  .fo-top,.fo-bottom {padding-inline:12px}
+  #fleetOrbit .fo-button {padding-inline:8px}
+  #fleetOrbit .fo-group {gap:6px}
+  #fleetOrbit .fo-group b {font-size:.9rem}
+  #orbitGraphic {margin-block:18px}
+}
+@media(max-width:1040px) {
+  .fo-layout {grid-template-columns:1fr}
+  .fo-sidebar {display:grid;grid-template-columns:1fr 1fr}
+  #orbitGraphic {margin:0}
+  #orbitJobs {max-height:340px}
+}
+@media(max-width:720px) {
+  .fo-header {flex-wrap:wrap;min-height:0;gap:14px}
+  .fo-heading,.fo-tools {width:100%;justify-content:space-between;gap:8px}
+  .fo-search {flex:1;width:auto}
+  .fo-search input {font-size:1rem}
+  .fo-search kbd, #orbitStage .fo-group, .fo-hint, #orbitGraphic .fo-tag, #orbitGraphic .fo-node-dot {display:none}
+  #orbitGraphic .fo-small-dot {display:block}
+  #orbitGraphic .fo-host-name {font-size:27px}
+  #orbitGraphic .fo-host-sub {font-size:22px}
+  #orbitStage {min-height:215px}
+  #orbitStage.fo-listing {min-height:370px}
+  #orbitGraphic {align-self:center;width:111%}
+  .fo-top {padding:10px}
+  .fo-top .fo-modes {width:100%}
+  .fo-top .fo-button {flex:1}
+  #orbitLegend {width:100%;gap:1px}
+  #fleetOrbit #orbitLegend .fo-button {gap:5px;padding:0 4px;min-height:38px;font-size:.83rem;white-space:nowrap}
+  .fo-sidebar {display:flex}
+  #orbitGroups:not(:empty) {display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:10px}
+  #fleetOrbit #orbitGroups .fo-group {position:static;display:flex;align-items:center;justify-content:center;min-height:43px;padding:5px 7px;background:var(--rw-hover)}
+  #orbitGroups .fo-group .fo-icon:last-child {display:none}
+  #fleetOrbit #orbitGroups .fo-group b {font-size:.82rem}
+  #fleetOrbit #orbitGroups .fo-group small {display:inline;margin-left:6px}
+  .fo-bottom {font-size:.8rem;gap:4px;padding:7px 10px;min-height:46px}
+  #fleetOrbit #orbitMotion {padding-inline:4px}
+  #fleetOrbit .fo-target {grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(0,.9fr);gap:8px;padding:8px 10px;font-size:.82rem}
+  .fo-target .fo-icon, .fo-labels span:nth-child(4), .fo-slots {display:none!important}
+  .fo-target .fo-state {font-size:.81rem}
+  .fo-target {scroll-margin-top:42px}
+  .fo-job {min-height:44px}
+  #orbitJobs {max-height:220px}
+  #fleetOrbit h1 {font-size:clamp(1.42rem,7.5vw,2rem)}
+  #orbitCount {font-size:.74rem;padding:4px 7px}
+}
+@media(max-width:400px) {
+  #fleetOrbit #orbitLegend .fo-button {gap:4px;font-size:.77rem;padding:0 3px}
+  #fleetOrbit #orbitGroups .fo-group {padding-inline:2px;gap:4px}
+  #fleetOrbit #orbitGroups .fo-group .fo-icon {display:none}
+  #fleetOrbit #orbitGroups .fo-group b {font-size:.78rem}
+  #orbitLegend {justify-content:space-between}
+  #fleetOrbit #orbitMotion {font-size:.77rem;gap:3px}
+  #orbitCounter {gap:5px}
+}
+@media(prefers-reduced-motion:reduce) {
+  #fleetOrbit *, #orbitGraphic .fo-motion, #orbitGraphic .fo-halo {animation:none!important;transition:none!important}
+}

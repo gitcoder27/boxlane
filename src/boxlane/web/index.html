@@ -10,6 +10,7 @@
   <link rel="preload" href="/static/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/runway.css">
+  <link rel="stylesheet" href="/static/orbit.css">
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
@@ -215,10 +216,57 @@
 
       <!-- 1. FLEET TOPOLOGY — LIVE 3-STAGE OFFLOAD FLOW -->
       <section class="panel" id="tab-topology" role="tabpanel" aria-labelledby="nav-topology">
-        <div class="view-header topology-header">
+        <!-- Orbit and the route simulator share the same fleet snapshot. -->
+        <section id="fleetOrbit" aria-labelledby="orbitTitle">
+          <div class="fo-header">
+            <div class="fo-heading"><h1 id="orbitTitle" tabindex="-1">Fleet topology</h1><span id="orbitCount" hidden></span></div>
+            <div class="fo-tools">
+              <label class="fo-search"><span data-orbit-icon="search"></span><input type="search" id="orbitSearch" aria-label="Search targets, lanes and providers" placeholder="Find a target" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+              <button id="orbitRouting" class="fo-button" type="button">Routing <span data-orbit-icon="down"></span></button>
+            </div>
+          </div>
+          <div id="orbitMessage" role="status">Loading fleet…</div>
+          <div id="orbitLayout" class="fo-layout" hidden>
+            <div class="fo-card fo-board">
+              <div class="fo-row fo-top">
+                <div id="orbitLegend" role="group" aria-label="Filter targets by status"></div>
+                <div class="fo-modes" role="group" aria-label="Fleet view">
+                  <button class="fo-button" id="orbitMap" type="button" aria-pressed="true"><span data-orbit-icon="orbit"></span>Orbit</button>
+                  <button class="fo-button" id="orbitList" type="button" aria-pressed="false"><span data-orbit-icon="list"></span>List</button>
+                </div>
+              </div>
+              <div id="orbitStage"></div>
+              <div id="orbitGroups" role="group" aria-label="Focus on a group"></div>
+              <div class="fo-bottom fo-row">
+                <div id="orbitCounter" role="status"></div>
+                <span class="fo-hint"><span data-orbit-icon="mouse"></span>Select a target to inspect</span>
+                <button class="fo-button" id="orbitMotion" type="button"></button>
+              </div>
+            </div>
+            <aside class="fo-sidebar" aria-label="Fleet details">
+              <div class="fo-card fo-inspector" tabindex="-1" id="orbitInspector">
+                <div class="fo-row">
+                  <span class="fo-kicker">Target inspector</span>
+                  <div class="fo-modes">
+                    <button class="fo-arrow" id="orbitPrev" type="button" aria-label="Previous target"><span data-orbit-icon="left"></span></button>
+                    <button class="fo-arrow" id="orbitNext" type="button" aria-label="Next target"><span data-orbit-icon="right"></span></button>
+                  </div>
+                </div>
+                <div id="orbitSelection" aria-live="polite"></div>
+                <button class="fo-action" id="orbitFocus" type="button" hidden></button>
+              </div>
+              <div class="fo-card fo-work">
+                <div class="fo-row"><h2><span data-orbit-icon="pulse"></span> <span id="orbitJobTitle">Active jobs</span></h2><span id="orbitJobCount"></span></div>
+                <div id="orbitJobs"></div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <div class="view-header topology-header" id="routingControls">
           <div class="view-header-copy">
-            <h1>Live compute router</h1>
-            <p class="view-sub">Real-time traffic from your local agents and host machine to active cloud offload lanes.</p>
+            <h2 id="routerTitle" tabindex="-1">Routing controls</h2>
+            <p class="view-sub">Trace traffic, compare routes and manage lane priorities.</p>
           </div>
           <div class="view-actions">
             <div class="segmented" id="laneFilterToggle" role="group" aria-label="Filter lanes">
@@ -875,6 +923,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
   <script src="/static/runway.js"></script>
+  <script src="/static/orbit.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

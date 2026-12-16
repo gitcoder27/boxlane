@@ -505,7 +505,7 @@
   function setTab(name, { updateHash = true } = {}) {
     if (!VALID_TABS.has(name)) name = "dispatch";
     state.tab = name;
-    document.body.classList.toggle("rw-dispatch", name === "dispatch");
+    document.body.classList.toggle("rw-shell", name === "dispatch" || name === "topology");
     document.querySelectorAll(".tab").forEach((b) => {
       const isAct = b.dataset.tab === name;
       b.classList.toggle("active", isAct);
@@ -526,7 +526,10 @@
     if (name === "hooks") loadHooks();
     if (name === "history") loadHistory();
     if (name === "playground") updatePgRoutePreview();
-    if (name === "topology") requestAnimationFrame(() => requestAnimationFrame(drawConduits));
+    if (name === "topology") {
+      orbit.update(state.fleet, state.dispatchFleetOffline);
+      requestAnimationFrame(() => requestAnimationFrame(drawConduits));
+    }
   }
 
   // ---------- DATA LOADERS & SSE ----------
@@ -559,6 +562,7 @@
 
     renderTopbar();
     if (state.tab === "dispatch") runway.update(state.fleet, state.dispatchFleetOffline);
+    if (state.tab === "topology") orbit.update(state.fleet, false);
     renderTopology({ preserveInspectorFocus });
     renderCatalog();
     renderPlaygroundLanes();
@@ -575,6 +579,7 @@
       if (e.message !== "Authentication required") {
         state.dispatchFleetOffline = true;
         if (state.tab === "dispatch") runway.update(state.fleet, true);
+        if (state.tab === "topology") orbit.update(state.fleet, true);
         setOffline(true, `Unable to reach Boxlane server (${e.message}). Retrying...`);
         if (!silent) toast(`Failed to load fleet: ${e.message}`, "err");
       }
@@ -654,6 +659,7 @@
       state.sse = null;
       state.dispatchFleetOffline = true;
       if (state.tab === "dispatch") runway.update(state.fleet, true);
+      if (state.tab === "topology") orbit.update(state.fleet, true);
       stopSSEReconnectTimer();
       if (!$("authGate").hidden) return;
       try {
@@ -707,6 +713,8 @@
     }
     $("hostPill").title = `${h.hostname} (${h.os}/${h.arch}) · Load 1m/5m/15m: ${h.load.join(" / ")} · Click for system doctor`;
     $("pillLanes").textContent = String(f.lanes.length);
+    $("pillLanes").title = f.lanes.length === 1 ? "1 lane" : f.lanes.length + " lanes";
+    $("nav-topology").setAttribute("aria-label", "Topology, " + $("pillLanes").title);
     if (f.catalog) $("pillProviders").textContent = String(f.catalog.length);
     requestAnimationFrame(updateNavIndicator);
   }
@@ -2753,6 +2761,7 @@
           toast(`Connected ${meta.name} as lane "${res.lane.id}"`);
           setTab("topology");
           await loadFleet();
+          orbit.inspectLane(res.lane.id);
         }
       } catch (e) {
         toast(e.message, "err");
@@ -3919,8 +3928,11 @@
           meta: `#${l.stage} ${l.provider}`,
           run: () => {
             state.selectedLaneId = l.id;
+            state.userPickedLane = true;
+            state.selectedJobSlotId = null;
             setTab("topology");
             renderTopology({ forceLanes: true });
+            orbit.inspectLane(l.id);
           },
         });
       });
@@ -4423,6 +4435,9 @@
     if (e.key === "/" && state.tab === "providers") {
       e.preventDefault();
       $("providerSearch").focus();
+    } else if (e.key === "/" && state.tab === "topology" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      $("orbitSearch").focus();
     } else if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       applyTheme(state.theme === "dark" ? "light" : "dark");
     }
@@ -4527,6 +4542,10 @@
 
   // Reuse the existing authenticated API and drawer focus/escape behavior.
   const runwayIcon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+  const orbit = window.createFleetOrbit({
+    $, esc, openJob: openMobileJobSheet, openLane: openMobileInspectorSheet,
+    showProviders: () => navigateFromDispatch("providers"),
+  });
   const runway = window.createRunway({
     $, esc, providerIcon, jobIcon: harnessIcon, duration: formatDuration, api,
     icons: {
@@ -4556,6 +4575,7 @@
       navigateFromDispatch("topology");
       renderTopology({ forceLanes: true });
       refreshCustomSimulation();
+      orbit.showRouting();
     },
   });
   init();

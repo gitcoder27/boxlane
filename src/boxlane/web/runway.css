@@ -1,7 +1,6 @@
-/* Runway materials are scoped to Dispatch so the original Topology palette and
-   its theme behavior remain unchanged. The simulator can also open in the
-   existing detail drawer. */
-body.rw-dispatch, .rw-sim {
+/* Dispatch and Fleet Orbit share a shell. The simulator can also open in
+   the existing detail drawer. */
+body.rw-shell, .rw-sim {
   --rw-bg:#111214; --rw-nav:#151618; --rw-card:#191a1c; --rw-bright:#1d1e21;
   --rw-line:#37393c; --rw-soft:#2c2d31; --rw-ink:#f7f7f5; --rw-text:#c3c6cb;
   --rw-sub:#acafb5; --rw-gold:#ffb251; --rw-green:#7addb4; --rw-red:#ff9ba7;
@@ -9,28 +8,28 @@ body.rw-dispatch, .rw-sim {
   --rw-grid:#c3c7ce10; --rw-scene-a:#1f2124; --rw-scene-b:#18191b;
   --rw-drawer:clamp(303px,27.5%,365px); --rw-radius:15px; --rw-speed:210ms;
 }
-:root[data-theme="light"] body.rw-dispatch, :root[data-theme="light"] .rw-sim {
+:root[data-theme="light"] body.rw-shell, :root[data-theme="light"] .rw-sim {
   --rw-bg:#f6f7fa; --rw-nav:#fff; --rw-card:#fff; --rw-bright:#f5f6f8;
   --rw-line:#c8cbd2; --rw-soft:#e4e6eb; --rw-ink:#1d222b; --rw-text:#414956;
   --rw-sub:#566172; --rw-gold:#93500b; --rw-green:#176c50; --rw-red:#a12a3c;
   --rw-blue:#255c98; --rw-hover:#eef0f4; --rw-picked:#fff0dc;
   --rw-grid:#555b621c; --rw-scene-a:#f1f3f6; --rw-scene-b:#fff;
 }
-body.rw-dispatch {background:var(--rw-bg)}
-body.rw-dispatch .ambient-grid, body.rw-dispatch .ambient-light, body.rw-dispatch .ambient-aurora {display:none}
-body.rw-dispatch .app-shell {max-width:1328px}
-body.rw-dispatch .topbar-inner {background:var(--rw-nav);border-color:var(--rw-line);box-shadow:none}
-body.rw-dispatch .brand-mark {color:var(--rw-gold);border-color:var(--rw-line);background:var(--rw-card)}
-body.rw-dispatch .brand-mark circle {fill:var(--rw-gold)}
-body.rw-dispatch .nav-tabs {background:transparent;border-color:transparent}
-body.rw-dispatch .nav-indicator {background:none;border:none;box-shadow:inset 0 -2px var(--rw-gold);border-radius:0}
-body.rw-dispatch .tab {color:var(--rw-sub);font-size:.875rem}
-body.rw-dispatch .tab:hover,body.rw-dispatch .tab.active,body.rw-dispatch .tab.active .tab-count {color:var(--rw-ink)}
-body.rw-dispatch .mobile-bottom-nav {background:var(--rw-nav);border-color:var(--rw-line)}
-body.rw-dispatch .mob-nav-btn.active {color:var(--rw-gold);background:var(--rw-picked)}
+body.rw-shell {background:var(--rw-bg)}
+body.rw-shell .ambient-grid, body.rw-shell .ambient-light, body.rw-shell .ambient-aurora {display:none}
+body.rw-shell .app-shell {max-width:1328px}
+body.rw-shell .topbar-inner {background:var(--rw-nav);border-color:var(--rw-line);box-shadow:none}
+body.rw-shell .brand-mark {color:var(--rw-gold);border-color:var(--rw-line);background:var(--rw-card)}
+body.rw-shell .brand-mark circle {fill:var(--rw-gold)}
+body.rw-shell .nav-tabs {background:transparent;border-color:transparent}
+body.rw-shell .nav-indicator {background:none;border:none;box-shadow:inset 0 -2px var(--rw-gold);border-radius:0}
+body.rw-shell .tab {color:var(--rw-sub);font-size:.875rem}
+body.rw-shell .tab:hover,body.rw-shell .tab.active,body.rw-shell .tab.active .tab-count {color:var(--rw-ink)}
+body.rw-shell .mobile-bottom-nav {background:var(--rw-nav);border-color:var(--rw-line)}
+body.rw-shell .mob-nav-btn.active {color:var(--rw-gold);background:var(--rw-picked)}
 @media(max-width:720px) {
   .mobile-bottom-nav {grid-template-columns:repeat(6,minmax(0,1fr))}
-  body.rw-dispatch .app-shell {padding-inline:15px}
+  body.rw-shell .app-shell {padding-inline:15px}
 }
 #tab-dispatch {color:var(--rw-ink);font-size:1rem;line-height:1.45}
 #tab-dispatch h1,#tab-dispatch h2,#tab-dispatch h3,.rw-sim h3 {font-weight:570;letter-spacing:-.035em;margin:0;line-height:1.2}
@@ -149,16 +148,16 @@ body.rw-dispatch .mob-nav-btn.active {color:var(--rw-gold);background:var(--rw-p
 @keyframes rw-flicker {0%,100%{opacity:.45}55%{opacity:1}}
 @keyframes rw-scan {0%,100%{transform:translateY(0);opacity:.28}50%{transform:translateY(-23px);opacity:.92}}
 @media(max-width:1180px) {
-  body.rw-dispatch {--rw-drawer:290px}
-  body.rw-dispatch .tab {padding-inline:8px}
-  body.rw-dispatch .host-text {display:none}
+  body.rw-shell {--rw-drawer:290px}
+  body.rw-shell .tab {padding-inline:8px}
+  body.rw-shell .host-text {display:none}
   .rw-scene {padding-inline:16px}
   .rw-decision {padding-inline:17px}
   .rw-cols {grid-template-columns:minmax(0,1.65fr) minmax(0,1fr) 84px 59px;padding-inline:12px;gap:9px}
   .rw-cols>:nth-child(2) {display:none}
 }
 @media(max-width:970px) {
-  body.rw-dispatch .tab-count,body.rw-dispatch .brand-ver {display:none}
+  body.rw-shell .tab-count,body.rw-shell .brand-ver {display:none}
   .rw-trace,.rw-lower {grid-template-columns:1fr}
   .rw-decision {border-left:0;border-top:1px solid var(--rw-line);padding:17px 19px;display:grid;grid-template-columns:1fr auto;gap:9px 16px;align-items:start}
   .rw-decision .rw-button {grid-area:1/2;width:auto;margin-top:0}
